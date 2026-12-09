@@ -474,6 +474,47 @@ def test_random_magbot_type() -> None:
         env.close()
 
 
+def test_default_station_pose() -> None:
+    # default layout (4x3 tiles): the station is located at the center of the top edge of the table
+    env = ReconfigurationEnv(magbot_types=('gripper',), seed=0, render_mode=None)
+    assert np.allclose(env.default_station_poses(*env.table_xy_limits), STATION_POSES)
+    assert np.allclose(env.stations[0].pos, STATION_POSES[0, :3]) and np.isclose(env.stations[0].yaw, STATION_POSES[0, 3])
+    env.close()
+
+
+@pytest.mark.parametrize('magbot_type', ReconfigurationEnv.MAGBOT_TYPES)
+@pytest.mark.parametrize(
+    ('layout_tiles', 'tile_params'),
+    [(np.ones((5, 4)), None), (np.ones((8, 6)), {'size': np.array([0.06, 0.06, 0.0176])})],
+    ids=['5x4_tiles', 'small_tiles'],
+)
+def test_positions_depend_on_layout(magbot_type: str, layout_tiles: np.ndarray, tile_params: dict | None) -> None:
+    env = ReconfigurationEnv(magbot_types=(magbot_type,), layout_tiles=layout_tiles, tile_params=tile_params, seed=0, render_mode=None)
+    (x_min, y_min), (x_max, y_max) = env.table_xy_limits
+    expected_xy_max = np.array(layout_tiles.shape) * 2.0 * env.tile_size[:2]
+    assert np.allclose([x_min, y_min], 0.0) and np.allclose([x_max, y_max], expected_xy_max)
+    # station at the center of the top edge
+    assert np.allclose(env.stations[0].pos[:2], [0.5 * (x_min + x_max), y_max])
+    # the sampled start positions are on the table and collision-free
+    for seed in range(5):
+        env.reset_scene(rng=np.random.default_rng(seed))
+        assert np.all(env.mover_start_xy_pos >= [x_min, y_min]) and np.all(env.mover_start_xy_pos <= [x_max, y_max])
+        poses = np.zeros((env.num_movers, 6))
+        poses[:, :2] = env.mover_start_xy_pos
+        poses[:, 2] = env.initial_mover_z_pos
+        info = env.step(mover_setposes=poses, num_cycles=NUM_CYCLES)
+        assert not any(info.values()), info
+    env.close()
+
+
+def test_station_off_the_table() -> None:
+    # the nominal mover positions of the station must be on the table
+    station_poses = STATION_POSES.copy()
+    station_poses[0, 1] += 0.2
+    with pytest.raises(AssertionError, match='on the table'):
+        ReconfigurationEnv(magbot_types=('sixD_platform',), station_poses=station_poses, render_mode=None)
+
+
 def test_invalid_initial_mover_xy_pos() -> None:
     with pytest.raises(AssertionError):
         ReconfigurationEnv(

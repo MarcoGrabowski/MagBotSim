@@ -21,8 +21,9 @@ class ReconfigurationRLEnv(ReconfigurationEnv, BasicMagBotSingleAgentEnv):
     Action: normalized increments of the mover set poses (x, y, yaw) for each mover (numpy array of shape (num_movers*3,) with values in
     [-1, 1], mover order). The (x,y)-increments of each mover are clipped to a norm of at most 1 and scaled by
     ``v_max_xy * num_cycles * cycle_time``, the yaw increments are scaled by ``v_max_yaw * num_cycles * cycle_time``. The (x,y) set
-    positions are clipped to the table. Within a step, the set poses are linearly interpolated from the previous to the new set poses
-    over all cycles, i.e. the movers move with a constant set velocity. The z-position and the a,b-rotations of the set poses are fixed.
+    positions are clipped to the table (``table_xy_limits``). Within a step, the set poses are linearly interpolated from the previous to
+    the new set poses over all cycles, i.e. the movers move with a constant set velocity. The z-position and the a,b-rotations of the set
+    poses are fixed.
 
     Observation: see ``_get_obs()``.
 
@@ -56,6 +57,8 @@ class ReconfigurationRLEnv(ReconfigurationEnv, BasicMagBotSingleAgentEnv):
         ``ReconfigurationEnv``), defaults to 0.001
     :param max_yaw_deviation: the maximum yaw deviation from the nearest multiple of 90 deg if a mover is not at a rotation point [rad]
         (see ``ReconfigurationEnv``), defaults to 10 deg
+    :param layout_tiles: the tile layout (see ``ReconfigurationEnv``), defaults to None, i.e. 4x3 tiles
+    :param tile_params: the mass and size of a tile (see ``ReconfigurationEnv``), defaults to None, i.e. the default tile
     :param num_cycles: the number of control cycles per step, defaults to 40
     :param render_every_cycle: whether to call ``render()`` after each integrator step, defaults to False
     :param v_max_xy: the maximum (x,y) set velocity of each mover [m/s], defaults to 2.0
@@ -87,6 +90,8 @@ class ReconfigurationRLEnv(ReconfigurationEnv, BasicMagBotSingleAgentEnv):
         magbot_station_randomization_x_range: float = 0.005,
         rotation_tol: float = 0.001,
         max_yaw_deviation: float = np.deg2rad(10.0),
+        layout_tiles: np.ndarray | None = None,
+        tile_params: dict[str, Any] | None = None,
         num_cycles: int = 40,
         render_every_cycle: bool = False,
         v_max_xy: float = 2.0,
@@ -111,6 +116,8 @@ class ReconfigurationRLEnv(ReconfigurationEnv, BasicMagBotSingleAgentEnv):
             magbot_station_randomization_x_range=magbot_station_randomization_x_range,
             rotation_tol=rotation_tol,
             max_yaw_deviation=max_yaw_deviation,
+            layout_tiles=layout_tiles,
+            tile_params=tile_params,
             seed=seed,
             render_mode=render_mode,
         )
@@ -138,13 +145,6 @@ class ReconfigurationRLEnv(ReconfigurationEnv, BasicMagBotSingleAgentEnv):
     ###################################################
     # Scene and set poses                             #
     ###################################################
-
-    @property
-    def table_xy_limits(self) -> tuple[np.ndarray, np.ndarray]:
-        """The minimum and maximum (x,y) positions on the table [m] (each a numpy array of shape (2,))."""
-        xy_min = np.array([self.x_pos_tiles.min() - self.tile_size[0], self.y_pos_tiles.min() - self.tile_size[1]])
-        xy_max = np.array([self.x_pos_tiles.max() + self.tile_size[0], self.y_pos_tiles.max() + self.tile_size[1]])
-        return xy_min, xy_max
 
     def reset_scene(
         self,

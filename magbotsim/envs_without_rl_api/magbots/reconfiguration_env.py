@@ -90,7 +90,8 @@ class ReconfigurationEnv(BasicMagBotEnv):
         i is generated in station i. The rail mounts are welded to the station if a mover leaves the nominal station position (see
         ``Station.get_mover_poses()``) along the entry axis of the station, and welded to the mover if the mover leaves the parked rail
         mount along the take-out axis.
-        Defaults to None, i.e. a single station at the top extrusion.
+        Defaults to None, i.e. a single station at the center of the top extrusion (top edge of the bounding box of the tile layout,
+        see ``default_station_poses()``). The nominal mover positions in the stations must be on the table (no wall collision).
     :param station_switch_tol: the maximum distance between a rail mount and the nominal station position (put-back), or between a
         mover set position and a parked rail mount (pick-up), at which the welds are switched [m], defaults to 0.001
     :param station_proxy_tol: the sideways misalignment with which a mover (or a MagBot carried by movers) can enter a station
@@ -105,6 +106,9 @@ class ReconfigurationEnv(BasicMagBotEnv):
         still possible [m], defaults to 0.001 (see ``check_rotation_violation()``)
     :param max_yaw_deviation: the maximum deviation of the yaw of a mover from the nearest multiple of 90 deg if the mover is not at a
         rotation point [rad], defaults to 10 deg (see ``check_rotation_violation()``)
+    :param layout_tiles: the tile layout (numpy array of shape (num_tiles_x, num_tiles_y), see ``BasicMagBotEnv``), defaults to None,
+        i.e. 4x3 tiles. The default station pose and the sampled mover start positions are derived from the layout.
+    :param tile_params: the mass and size of a tile (see ``BasicMagBotEnv``), defaults to None, i.e. the default tile (0.24 m x 0.24 m)
     :param seed: the seed of the RNG used for the randomization (``self.rng``), defaults to None
     :param render_mode: the render mode, defaults to 'human'. Use None to run without rendering (e.g. in tests).
     """
@@ -113,7 +117,10 @@ class ReconfigurationEnv(BasicMagBotEnv):
     # station type and number of connections of each MagBot type
     STATION_CLASSES: dict[str, type[Station]] = {'gripper': GripperStation, 'sixD_platform': PlatformStation}
     NUM_CONNECTIONS = {'gripper': GripperMagBotsAPM4330.NUM_CONNECTIONS, 'sixD_platform': SixDPlatformMagBotsAPM4330.NUM_CONNECTIONS}
-    DEFAULT_STATION_POSES = np.array([[0.480, 0.720, 0.01, np.deg2rad(-90)]])  # single station at the top extrusion
+    # default layout (4x3 tiles) and z-position and yaw of the default station (see default_station_poses())
+    DEFAULT_LAYOUT_SHAPE = (4, 3)
+    DEFAULT_STATION_Z = 0.01  # [m]
+    DEFAULT_STATION_YAW = np.deg2rad(-90)  # [rad]
     # MuJoCo options of the Gripper MagBot (set by GripperMagBotsAPM4330), which are also used for the 6D-Platform MagBot
     OPTION_XML_STR = (
         '\t<option timestep="0.001" cone="elliptic" jacobian="dense" gravity="0 0 -9.81" '
@@ -135,6 +142,8 @@ class ReconfigurationEnv(BasicMagBotEnv):
         magbot_station_randomization_x_range: float = 0.005,
         rotation_tol: float = 0.001,
         max_yaw_deviation: float = np.deg2rad(10.0),
+        layout_tiles: np.ndarray | None = None,
+        tile_params: dict[str, Any] | None = None,
         seed: int | None = None,
         render_mode: str | None = 'human',
     ) -> None:
@@ -208,26 +217,10 @@ class ReconfigurationEnv(BasicMagBotEnv):
         # fixed start positions of the chosen MagBot type (None: the start positions are sampled), e.g. reused at each RL reset
         self.fixed_mover_start_xy_pos = None if initial_mover_xy_pos is None else initial_mover_xy_pos.copy()
 
-        # stations (the station type depends on the MagBot type)
-        if station_poses is None:
-            station_poses = self.DEFAULT_STATION_POSES
-        assert station_poses.ndim == 2 and station_poses.shape[1] == 4
-        self.num_stations = station_poses.shape[0]
-        assert self.num_stations >= self.num_magbots, 'MagBot i is generated in station i, i.e. at least one station per MagBot required'
-        station_class = self.STATION_CLASSES[self.magbot_type]
-        self.stations = [
-            station_class(pos=station_poses[idx_station, :3], yaw=station_poses[idx_station, 3], name=f'station_{idx_station}')
-            for idx_station in range(0, self.num_stations)
-        ]
-        self.station_switch_tol = station_switch_tol
-
-        # mover set poses at the stations (the equality constraints of the rail mounts are only switched at these positions)
-        # shape: (num_stations, num_connections, 6), [:, idx_c, :]: pose of the mover docked at connection idx_c
-        self.station_mover_poses = np.array([station.get_mover_poses(z_m=self.initial_mover_z_pos) for station in self.stations])
-
         # init BasicMagBotEnv
         super().__init__(
-            layout_tiles=np.ones((4, 3)),
+            layout_tiles=np.ones(self.DEFAULT_LAYOUT_SHAPE) if layout_tiles is None else layout_tiles,
+            tile_params=tile_params,
             num_movers=mover_count,
             mover_params=mover_params,
             initial_mover_zpos=self.initial_mover_z_pos,
@@ -239,6 +232,11 @@ class ReconfigurationEnv(BasicMagBotEnv):
             use_mj_passive_viewer=True,
             use_profile_frame=True,
         )
+
+        # stations (the station type depends on the MagBot type); created after BasicMagBotEnv.__init__(), since the default station
+        # pose depends on the tile layout
+        self.station_switch_tol = station_switch_tol
+        self._create_stations(station_poses=station_poses)
 
         # impedance controllers (all DoFs, i.e. actuators for all DoFs are generated)
         # the rotational damping is computed from the rotational inertia of the movers, which keeps the controller stable regardless of
@@ -262,6 +260,64 @@ class ReconfigurationEnv(BasicMagBotEnv):
         self.initial_mover_xy_pos = self.mover_start_xy_pos.copy()
         # save the full model XML next to this script
         self.save_model_xml()
+
+    ###################################################
+    # Table and stations                              #
+    ###################################################
+
+    @property
+    def table_xy_limits(self) -> tuple[np.ndarray, np.ndarray]:
+        """The minimum and maximum (x,y) positions on the table, i.e. the bounding box of the tile layout [m] (each a numpy array of
+        shape (2,)).
+        """
+        xy_min = np.array([self.x_pos_tiles.min() - self.tile_size[0], self.y_pos_tiles.min() - self.tile_size[1]])
+        xy_max = np.array([self.x_pos_tiles.max() + self.tile_size[0], self.y_pos_tiles.max() + self.tile_size[1]])
+        return xy_min, xy_max
+
+    @classmethod
+    def default_station_poses(cls, table_xy_min: np.ndarray, table_xy_max: np.ndarray) -> np.ndarray:
+        """Return the default station poses: a single station at the center of the top extrusion, i.e. the station anchor is located
+        at the center of the top edge (maximum y) of the table (``DEFAULT_STATION_Z``, ``DEFAULT_STATION_YAW``).
+
+        :param table_xy_min: the minimum (x,y) position on the table (numpy array of shape (2,)) [m], see ``table_xy_limits``
+        :param table_xy_max: the maximum (x,y) position on the table (numpy array of shape (2,)) [m], see ``table_xy_limits``
+        :return: the poses of the station anchors (numpy array of shape (1, 4): (x, y, z) position in m and yaw in rad)
+        """
+        x_center = 0.5 * (table_xy_min[0] + table_xy_max[0])
+        return np.array([[x_center, table_xy_max[1], cls.DEFAULT_STATION_Z, cls.DEFAULT_STATION_YAW]])
+
+    def _create_stations(self, station_poses: np.ndarray | None) -> None:
+        """Create the stations (type of the chosen MagBot type) and the mover set poses at the stations. The nominal mover positions in
+        the stations must be on the table (no wall collision).
+
+        :param station_poses: the poses of the station anchors (numpy array of shape (num_stations, 4)), None: default station poses
+            (see ``default_station_poses()``)
+        """
+        if station_poses is None:
+            station_poses = self.default_station_poses(*self.table_xy_limits)
+        assert station_poses.ndim == 2 and station_poses.shape[1] == 4
+        self.num_stations = station_poses.shape[0]
+        assert self.num_stations >= self.num_magbots, 'MagBot i is generated in station i, i.e. at least one station per MagBot required'
+        station_class = self.STATION_CLASSES[self.magbot_type]
+        self.stations = [
+            station_class(pos=station_poses[idx_station, :3], yaw=station_poses[idx_station, 3], name=f'station_{idx_station}')
+            for idx_station in range(0, self.num_stations)
+        ]
+
+        # mover set poses at the stations (the equality constraints of the rail mounts are only switched at these positions)
+        # shape: (num_stations, num_connections, 6), [:, idx_c, :]: pose of the mover docked at connection idx_c
+        self.station_mover_poses = np.array([station.get_mover_poses(z_m=self.initial_mover_z_pos) for station in self.stations])
+
+        # the movers docked at the stations must be on the table
+        docked_yaws = self.station_mover_poses[:, :, 5].flatten()
+        docked_qpos = np.zeros((len(docked_yaws), 7))
+        docked_qpos[:, :2] = self.station_mover_poses[:, :, :2].reshape((-1, 2))
+        docked_qpos[:, 3] = np.cos(0.5 * docked_yaws)
+        docked_qpos[:, 6] = np.sin(0.5 * docked_yaws)
+        c_size_arr = np.repeat(self.get_c_size_arr(c_size=self.c_size, num_reps=self.num_movers)[:1], len(docked_qpos), axis=0)
+        assert self.qpos_is_valid(qpos=docked_qpos, c_size=c_size_arr + self.c_size_offset, add_safety_offset=False).all(), (
+            'the nominal mover positions of the stations must be on the table (check station_poses and the tile layout)'
+        )
 
     ###################################################
     # Attachments                                     #
@@ -654,8 +710,7 @@ class ReconfigurationEnv(BasicMagBotEnv):
         :param max_trials: the maximum number of trials per mover, defaults to 1000
         :return: the (x,y) start positions of the movers (numpy array of shape (num_movers,2)) [m]
         """
-        xy_min = np.array([self.x_pos_tiles.min() - self.tile_size[0], self.y_pos_tiles.min() - self.tile_size[1]])
-        xy_max = np.array([self.x_pos_tiles.max() + self.tile_size[0], self.y_pos_tiles.max() + self.tile_size[1]])
+        xy_min, xy_max = self.table_xy_limits
         mover_xy_pos = np.zeros((self.num_movers, 2))
         for idx_mover in range(0, self.num_movers):
             for _ in range(0, max_trials):
@@ -1054,15 +1109,23 @@ if __name__ == '__main__':
     # positions (rotation points), pick up the MagBot from the station, take it out, put it back, leave the station and rotate back.
     # More extensive demos (e.g. with more movers than connections) are located in the MagBotSim_Solutions repository.
     magbot_type = 'gripper'  # 'gripper' or 'sixD_platform'
-    # start positions of the movers in connection order (rotation points) [m]
-    start_xy = {'gripper': [[0.24, 0.36], [0.72, 0.36], [0.48, 0.24]], 'sixD_platform': [[0.72, 0.36], [0.24, 0.36]]}
-    env = ReconfigurationEnv(magbot_types=(magbot_type,), initial_mover_xy_pos=np.array(start_xy[magbot_type]))
+    env = ReconfigurationEnv(magbot_types=(magbot_type,))
     num_cycles = 20
+
+    # start positions of the movers in connection order, derived from the tile layout: the rotation points nearest to the docked mover
+    # positions shifted to the center of the table (y), connection 2 of the Gripper MagBot one tile half-size lower. With the default
+    # layout: gripper [[0.24, 0.36], [0.72, 0.36], [0.48, 0.24]], sixD_platform [[0.72, 0.36], [0.24, 0.36]] [m]
+    station = env.stations[0]
+    p_station = env.station_mover_poses[0]
+    table_xy_min, table_xy_max = env.table_xy_limits
+    start_targets = np.stack([p_station[:, 0], np.full(env.num_connections, 0.5 * (table_xy_min[1] + table_xy_max[1]))], axis=1)
+    if magbot_type == 'gripper':
+        start_targets[2, 1] -= env.tile_size[1]
+    start_dists = np.linalg.norm(env.rotation_points[np.newaxis, :, :] - start_targets[:, np.newaxis, :], axis=2)
+    env.reset_scene(mover_start_xy_pos=env.rotation_points[np.argmin(start_dists, axis=1)])
 
     # mover set poses (connection order): in the station, at the station entrances (145 mm along the entry axis of the station), 200 mm
     # in front of the entrances and at the start positions (with the docking yaws and with a yaw of 0)
-    station = env.stations[0]
-    p_station = env.station_mover_poses[0]
     p_entrance = p_station.copy()
     p_entrance[:, :2] += np.stack([np.zeros(env.num_movers), 0.145 * station.MOVER_ENTRY_SIGNS], axis=1) @ station.rotation_matrix_xy().T
     p_pre_station = p_entrance.copy()
@@ -1078,8 +1141,11 @@ if __name__ == '__main__':
     magbot_taken_out = env.get_magbot_setpose_from_mover_poses(mover_poses=p_taken_out)
 
     def move(start: np.ndarray, end: np.ndarray, magbot: bool = False, duration: float = 1.0, hold: float = 0.25) -> None:
-        """Move the movers (or the MagBot) linearly from start to end and hold the end pose."""
+        """Move the movers (or the MagBot) linearly from start to end and hold the end pose. The duration is extended for long moves
+        (max. (x,y) speed: 0.4 m/s), e.g. on larger tile layouts.
+        """
         dt = env.cycle_time * num_cycles
+        duration = max(duration, float(np.max(np.linalg.norm(np.reshape(end - start, (-1, end.shape[-1]))[:, :2], axis=1))) / 0.4)
         for s in np.concatenate([np.linspace(0.0, 1.0, int(duration / dt)), np.ones(int(hold / dt))]):
             setposes = start + s * (end - start)
             info = env.step(mover_setposes=env.get_mover_poses_from_magbot_setpose(setposes) if magbot else setposes, num_cycles=num_cycles)

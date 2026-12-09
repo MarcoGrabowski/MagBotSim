@@ -9,14 +9,15 @@ from magbotsim import (
     SixDPlatformMagBotsAPM4330,
     StationCollisionProxies,
 )
+from magbotsim.envs_without_rl_api.magbots.reconfiguration_env import ReconfigurationEnv
 from magbotsim.magbots.mover_coupling import NO_INDEX
 from magbotsim.utils import geometry_2D_utils, rotations_utils
 
 
 class ReconfigurationTransportEnv(BasicMagBotEnv):
-    """Transport benchmark environment with two movers and one 6D-Platform MagBot. The tile layout, the profile frame and the station
-    are the same as in ``ReconfigurationEnv``. At the beginning, the MagBot is parked in a ``PlatformStation`` at the top extrusion and
-    the movers are free on the table at the positions ``initial_mover_xy_pos``.
+    """Transport benchmark environment with two movers and one 6D-Platform MagBot. The default tile layout, the profile frame and the
+    default station are the same as in ``ReconfigurationEnv``. At the beginning, the MagBot is parked in a ``PlatformStation`` at the
+    center of the top extrusion and the movers are free on the table at the positions ``initial_mover_xy_pos``.
 
     The task is an infinite transport task: the movers pick up the MagBot from the station, take a product from the supply rack at the
     bottom long side of the table (the product can only be lifted off the poles of the rack by the platform) and drop it into the bin
@@ -25,6 +26,12 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
     delivered (``num_delivered_products``) and respawned in the supply rack (see ``respawn_product()``), i.e. the supply never runs empty. A
     product that rests anywhere else below the platform heights (table, frame, floor) is counted as dropped (``num_dropped_products``)
     and respawned as well. The supply rack, the product and the bin are those of ``SixDPlatformMagBotApplicationExampleEnv``.
+
+    The positions of the station, the supply rack, the product, the bin and the platform set poses of the transport task are derived
+    from the tile layout (see ``_compute_task_geometry()``): the station is located at the center of the top edge of the table (see
+    ``ReconfigurationEnv.default_station_poses()``), the supply rack at the bottom edge at a fixed distance from the right edge, and the
+    bin at the bottom edge such that mover a is located at a rotation point when the platform is tilted (with the default layout: the
+    center of the bottom left tile).
 
     The station mechanics are the same as in ``ReconfigurationEnv``: both movers carry the same mover adapter, i.e. any mover can pick
     up any rail mount of the MagBot (see ``MagBotMoverCoupling``). The assignment of the movers to the connections is determined at
@@ -81,14 +88,15 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         still possible [m], defaults to 0.001 (see ``check_rotation_violation()``)
     :param max_yaw_deviation: the maximum deviation of the yaw of a mover from the nearest multiple of 90 deg if the mover is not at a
         rotation point [rad], defaults to 10 deg (see ``check_rotation_violation()``)
+    :param layout_tiles: the tile layout (numpy array of shape (num_tiles_x, num_tiles_y), see ``BasicMagBotEnv``), defaults to None,
+        i.e. 4x3 tiles. The station, the transport task and the sampled mover start positions are derived from the layout.
+    :param tile_params: the mass and size of a tile (see ``BasicMagBotEnv``), defaults to None, i.e. the default tile (0.24 m x 0.24 m)
     :param seed: the seed of the RNG used for the randomization (``self.rng``), defaults to None
     :param render_mode: the render mode, defaults to 'human'. Use None to run without rendering (e.g. in tests).
     """
 
     NUM_MOVERS = 2
     NUM_CONNECTIONS = SixDPlatformMagBotsAPM4330.NUM_CONNECTIONS
-    # single station at the top extrusion (pose of the station anchor: x, y, z, yaw), same as in ReconfigurationEnv
-    STATION_POSES = np.array([[0.480, 0.720, 0.01, np.deg2rad(-90)]])
     # MuJoCo options of the Gripper MagBot (set by GripperMagBotsAPM4330), which are also used by ReconfigurationEnv for the 6D-Platform
     # MagBot
     OPTION_XML_STR = (
@@ -101,16 +109,24 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
 
     # supply rack, product and bin of SixDPlatformMagBotApplicationExampleEnv. All z-positions are shifted by the difference between the
     # top of the profile frame (0.065 m) and the top of the extrusions of the application example (0.06 m), so that the rack and the bin
-    # are mounted to the profile frame in the same way.
+    # are mounted to the profile frame in the same way. The (x,y) positions are derived from the tile layout (see
+    # _compute_task_geometry()), the offsets below result in the positions of the application example for the default layout (4x3 tiles).
     FRAME_Z_OFFSET = 0.005  # [m]
-    # pose of the supply rack (x, y, z, yaw) at the bottom long side of the table, same x,y-position as in the application example
-    SUPPLY_RACK_POSE = np.array([0.66518, 0.0055, 0.03 + FRAME_Z_OFFSET, np.pi])
-    # position of the product in the supply rack (x, y, z) [m]
-    PRODUCT_SUPPLY_POS = np.array([0.61019, 0.0673, 0.22752 + FRAME_Z_OFFSET])
-    # pose of the bin (x, y, z, yaw) at the bottom long side of the table, left of the supply rack: the container of the application
-    # example (top long side) mirrored to the bottom long side, i.e. it hangs outside the bottom profile of the frame (x from 0.22041 to
-    # 0.42041 m, i.e. centered below the platform at the bin, see BIN_PLATFORM_POSE)
-    BIN_POSE = np.array([0.22041, -0.0555, -0.037 + FRAME_Z_OFFSET, 0.0])
+    # supply rack at the bottom long side of the table: (x, y) offset of the supply rack from the bottom right corner of the table (x_max,
+    # y_min), z-position and yaw
+    SUPPLY_RACK_XY_OFFSET = np.array([-0.29482, 0.0055])  # [m]
+    SUPPLY_RACK_Z = 0.03 + FRAME_Z_OFFSET  # [m]
+    SUPPLY_RACK_YAW = np.pi  # [rad]
+    # (x, y) offset of the product in the supply rack from the supply rack and z-position of the product [m]
+    PRODUCT_SUPPLY_XY_OFFSET = np.array([-0.05499, 0.0618])
+    PRODUCT_SUPPLY_Z = 0.22752 + FRAME_Z_OFFSET
+    # bin at the bottom long side of the table, left of the supply rack: the container of the application example (top long side)
+    # mirrored to the bottom long side, i.e. it hangs outside the bottom profile of the frame. (x, y) offset of the bin from (x of the
+    # platform at the bin, y_min), i.e. the bin is centered below the platform at the bin (x from -0.1 to 0.1 m relative to the platform),
+    # z-position and yaw
+    BIN_XY_OFFSET = np.array([-0.1, -0.0555])  # [m]
+    BIN_Z = -0.037 + FRAME_Z_OFFSET  # [m]
+    BIN_YAW = 0.0  # [rad]
     # inner box of the bin in the bin body frame: (x_min, x_max), (y_min, y_max), z_max (rim) [m]
     BIN_INNER_X_RANGE = (0.003, 0.197)
     BIN_INNER_Y_RANGE = (-0.150, 0.0)
@@ -122,19 +138,24 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
 
     # platform set poses (x, y, z, a, b, c) of the transport task [m, rad]. The platform c-rotation is always 0, i.e. the movers stay
     # parallel to the bottom long side, at which the supply rack and the bin are located (as at the supply of the application example).
-    SUPPLY_APPROACH_PLATFORM_POSE = np.array([0.56133, 0.36, 0.205 + FRAME_Z_OFFSET, 0.0, 0.0, 0.0])
-    SUPPLY_PLATFORM_POSE = np.array([0.61019, 0.133, 0.205 + FRAME_Z_OFFSET, 0.0, 0.0, 0.0])  # under the product
+    # under the product: same (x,y) position as the product, y offset from the supply rack; z-position
+    SUPPLY_PLATFORM_Y_OFFSET = 0.1275  # [m]
+    SUPPLY_PLATFORM_Z = 0.205 + FRAME_Z_OFFSET  # [m]
+    # approach of the supply rack: x offset from the product, y at the center of the table [m]
+    SUPPLY_APPROACH_PLATFORM_X_OFFSET = -0.04886
     # the product is lifted off the poles of the supply rack, but the platform stays below the poles
     PICK_PLATFORM_Z = 0.235 + FRAME_Z_OFFSET
     # the platform is pulled out of the supply rack with the product (the platform is clear of the poles) and moves to the bin at this
-    # y-position
-    RETRACT_PLATFORM_Y = 0.222
+    # y-position, given as offset from the supply rack [m]
+    RETRACT_PLATFORM_Y_OFFSET = 0.2165
     # above the bin, the platform is close to the bottom long side, i.e. the product rests at the bin-side edge of the platform. When the
     # platform is tilted towards the bin, the product tips over this edge and falls over the frame into the bin. Tilting the platform
     # rotates mover a (gear ratio ~8.4, i.e. the max. yaw deviation of 10 deg only allows a tilt of ~1.2 deg), i.e. mover a must be at a
-    # rotation point: with the mover distance at PICK_PLATFORM_Z (0.40082 m), mover a is at the center of the bottom left tile
-    # (0.12, 0.12) and mover b at (0.52082, 0.12).
-    BIN_PLATFORM_POSE = np.array([0.32041, 0.12, PICK_PLATFORM_Z, 0.0, 0.0, 0.0])
+    # rotation point: mover a is placed at the rotation point nearest to the bottom left corner of the table (x_min, y_min) plus
+    # BIN_MOVER_A_TARGET_OFFSET (default layout: center of the bottom left tile (0.12, 0.12)). With the mover distance at PICK_PLATFORM_Z
+    # (0.40082 m), the platform is located BIN_PLATFORM_X_OFFSET next to mover a (default layout: mover b at (0.52082, 0.12)).
+    BIN_MOVER_A_TARGET_OFFSET = np.array([0.12, 0.12])  # [m]
+    BIN_PLATFORM_X_OFFSET = 0.20041  # [m]
     DUMP_PLATFORM_A_ROT = 0.244  # [rad] tilt towards -y (bin), i.e. the max. platform a-rotation
 
     def __init__(
@@ -146,6 +167,8 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         magbot_station_randomization_x_range: float = 0.005,
         rotation_tol: float = 0.001,
         max_yaw_deviation: float = np.deg2rad(10.0),
+        layout_tiles: np.ndarray | None = None,
+        tile_params: dict[str, Any] | None = None,
         seed: int | None = None,
         render_mode: str | None = 'human',
     ) -> None:
@@ -196,17 +219,7 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         # fixed start positions (None: the start positions are sampled), e.g. reused at each reset
         self.fixed_mover_start_xy_pos = None if initial_mover_xy_pos is None else initial_mover_xy_pos.copy()
 
-        # station (MagBot 0 is generated in station 0)
-        self.num_stations = self.STATION_POSES.shape[0]
-        self.stations = [
-            PlatformStation(pos=self.STATION_POSES[idx_station, :3], yaw=self.STATION_POSES[idx_station, 3], name=f'station_{idx_station}')
-            for idx_station in range(0, self.num_stations)
-        ]
         self.station_switch_tol = station_switch_tol
-
-        # mover set poses at the stations (the equality constraints of the rail mounts are only switched at these positions)
-        # shape: (num_stations, num_connections, 6), [:, idx_c, :]: pose of the mover docked at connection idx_c
-        self.station_mover_poses = np.array([station.get_mover_poses(z_m=self.initial_mover_z_pos) for station in self.stations])
 
         # product (counters are reset in reset_scene())
         self.product_joint_name = 'product_joint'
@@ -215,7 +228,8 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
 
         # init BasicMagBotEnv
         super().__init__(
-            layout_tiles=np.ones((4, 3)),
+            layout_tiles=np.ones(ReconfigurationEnv.DEFAULT_LAYOUT_SHAPE) if layout_tiles is None else layout_tiles,
+            tile_params=tile_params,
             num_movers=mover_count,
             mover_params=mover_params,
             initial_mover_zpos=self.initial_mover_z_pos,
@@ -227,6 +241,18 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
             use_mj_passive_viewer=True,
             use_profile_frame=True,
         )
+
+        # station (MagBot 0 is generated in station 0) and transport task, both derived from the tile layout
+        station_poses = ReconfigurationEnv.default_station_poses(*self.table_xy_limits)
+        self.num_stations = station_poses.shape[0]
+        self.stations = [
+            PlatformStation(pos=station_poses[idx_station, :3], yaw=station_poses[idx_station, 3], name=f'station_{idx_station}')
+            for idx_station in range(0, self.num_stations)
+        ]
+        # mover set poses at the stations (the equality constraints of the rail mounts are only switched at these positions)
+        # shape: (num_stations, num_connections, 6), [:, idx_c, :]: pose of the mover docked at connection idx_c
+        self.station_mover_poses = np.array([station.get_mover_poses(z_m=self.initial_mover_z_pos) for station in self.stations])
+        self._compute_task_geometry()
 
         # impedance controllers (all DoFs, i.e. actuators for all DoFs are generated)
         # the rotational damping is computed from the rotational inertia of the movers, which keeps the controller stable regardless of
@@ -250,6 +276,59 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         self.initial_mover_xy_pos = self.mover_start_xy_pos.copy()
         # save the full model XML next to this script
         self.save_model_xml()
+
+    ###################################################
+    # Table and task geometry                         #
+    ###################################################
+
+    @property
+    def table_xy_limits(self) -> tuple[np.ndarray, np.ndarray]:
+        """The minimum and maximum (x,y) positions on the table, i.e. the bounding box of the tile layout [m] (each a numpy array of
+        shape (2,)).
+        """
+        xy_min = np.array([self.x_pos_tiles.min() - self.tile_size[0], self.y_pos_tiles.min() - self.tile_size[1]])
+        xy_max = np.array([self.x_pos_tiles.max() + self.tile_size[0], self.y_pos_tiles.max() + self.tile_size[1]])
+        return xy_min, xy_max
+
+    def _compute_task_geometry(self) -> None:
+        """Compute the poses of the supply rack, the product and the bin and the platform set poses of the transport task.
+
+        The poses are derived from the tile layout (see the class constants for the offsets):
+
+        - ``supply_rack_pose``: pose of the supply rack (x, y, z, yaw) at the bottom edge of the table, at a fixed distance from the
+          right edge
+        - ``product_supply_pos``: position of the product in the supply rack (x, y, z)
+        - ``supply_approach_platform_pose``, ``supply_platform_pose``: platform set poses in front of and under the product
+        - ``retract_platform_y``: y-position at which the platform is pulled out of the supply rack and moves to the bin
+        - ``bin_platform_pose``: platform set pose above the bin, mover a is located at a rotation point (the platform is tilted there)
+        - ``bin_pose``: pose of the bin (x, y, z, yaw) at the bottom edge of the table, centered below the platform at the bin
+
+        The default layout (4x3 tiles) results in the positions of the application example (``SixDPlatformMagBotApplicationExampleEnv``).
+        """
+        (x_min, y_min), (x_max, y_max) = self.table_xy_limits
+        # supply rack, product and platform poses at the supply rack
+        rack_xy = np.array([x_max, y_min]) + self.SUPPLY_RACK_XY_OFFSET
+        self.supply_rack_pose = np.array([*rack_xy, self.SUPPLY_RACK_Z, self.SUPPLY_RACK_YAW])
+        product_xy = rack_xy + self.PRODUCT_SUPPLY_XY_OFFSET
+        self.product_supply_pos = np.array([*product_xy, self.PRODUCT_SUPPLY_Z])
+        self.supply_platform_pose = np.array(
+            [product_xy[0], rack_xy[1] + self.SUPPLY_PLATFORM_Y_OFFSET, self.SUPPLY_PLATFORM_Z, 0.0, 0.0, 0.0]
+        )
+        self.supply_approach_platform_pose = np.array(
+            [product_xy[0] + self.SUPPLY_APPROACH_PLATFORM_X_OFFSET, 0.5 * (y_min + y_max), self.SUPPLY_PLATFORM_Z, 0.0, 0.0, 0.0]
+        )
+        self.retract_platform_y = float(rack_xy[1] + self.RETRACT_PLATFORM_Y_OFFSET)
+        # platform pose at the bin: mover a at the rotation point nearest to the target position
+        assert len(self.rotation_points) > 0, 'the transport task requires a rotation point for mover a at the bin'
+        mover_a_target_xy = np.array([x_min, y_min]) + self.BIN_MOVER_A_TARGET_OFFSET
+        mover_a_xy = self.rotation_points[np.argmin(np.linalg.norm(self.rotation_points - mover_a_target_xy, axis=1))]
+        assert np.all(np.abs(mover_a_xy - mover_a_target_xy) <= self.tile_size[:2] + 1e-9), (
+            'no rotation point for mover a near the bottom left corner of the table (check the tile layout)'
+        )
+        self.bin_platform_pose = np.array([mover_a_xy[0] + self.BIN_PLATFORM_X_OFFSET, mover_a_xy[1], self.PICK_PLATFORM_Z, 0.0, 0.0, 0.0])
+        # bin below the platform at the bin
+        bin_xy = np.array([self.bin_platform_pose[0], y_min]) + self.BIN_XY_OFFSET
+        self.bin_pose = np.array([*bin_xy, self.BIN_Z, self.BIN_YAW])
 
     ###################################################
     # Attachments                                     #
@@ -376,7 +455,7 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
                 f'\t\t<mesh name="container_back_mesh" file="{mesh_dir}/container_back.stl" scale="1 1 1"/>',
             ]
         )
-        rack_pose = self._pose_attr_str(self.SUPPLY_RACK_POSE)
+        rack_pose = self._pose_attr_str(self.supply_rack_pose)
         bodies = '\n'.join(
             [
                 '\n\t\t<!-- supply rack -->',
@@ -399,7 +478,7 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
                 'material="black"/>',
                 '\t\t</body>',
                 '\n\t\t<!-- bin -->',
-                f'\t\t<body name="product_container" {self._pose_attr_str(self.BIN_POSE)} gravcomp="1">',
+                f'\t\t<body name="product_container" {self._pose_attr_str(self.bin_pose)} gravcomp="1">',
                 '\t\t\t<geom name="container_front" type="mesh" mesh="container_front_mesh" mass="0.5" pos="0.0 0.0 0.0" '
                 'material="black"/>',
                 '\t\t\t<geom name="container_back" type="mesh" mesh="container_back_mesh" mass="0.5" pos="0.0 -0.153 0.0" '
@@ -412,7 +491,7 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
                 'material="black"/>',
                 '\t\t</body>',
                 '\n\t\t<!-- product -->',
-                f'\t\t<body name="product_body" pos="{" ".join(f"{v:.5f}" for v in self.PRODUCT_SUPPLY_POS)}" gravcomp="0">',
+                f'\t\t<body name="product_body" pos="{" ".join(f"{v:.5f}" for v in self.product_supply_pos)}" gravcomp="0">',
                 '\t\t\t<geom name="product_geom_0" type="box" size="0.0495 0.03205 0.01" mass="0.06" pos="0 0 0" euler="0 0 0" '
                 'material="white" solref="0.005 1" priority="1" friction="0.24 0.0001 0.00001" condim="6"/>',
                 '\t\t\t<geom name="product_geom_1" type="box" size="0.055 0.0375 0.0015" mass="0.004" pos="0 0 0.0115" euler="0 0 0" '
@@ -764,13 +843,13 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         :return: True if the product is inside the bin, False otherwise
         """
         product_pos = self.data.qpos[self.product_qpos_adr : self.product_qpos_adr + 3]
-        c, s = np.cos(self.BIN_POSE[3]), np.sin(self.BIN_POSE[3])
-        delta_xy = product_pos[:2] - self.BIN_POSE[:2]
+        c, s = np.cos(self.bin_pose[3]), np.sin(self.bin_pose[3])
+        delta_xy = product_pos[:2] - self.bin_pose[:2]
         rel_x, rel_y = c * delta_xy[0] + s * delta_xy[1], -s * delta_xy[0] + c * delta_xy[1]  # position in the bin body frame
         return bool(
             self.BIN_INNER_X_RANGE[0] <= rel_x <= self.BIN_INNER_X_RANGE[1]
             and self.BIN_INNER_Y_RANGE[0] <= rel_y <= self.BIN_INNER_Y_RANGE[1]
-            and product_pos[2] <= self.BIN_POSE[2] + self.BIN_RIM_Z
+            and product_pos[2] <= self.bin_pose[2] + self.BIN_RIM_Z
         )
 
     def is_product_dropped(self) -> bool:
@@ -1154,14 +1233,20 @@ if __name__ == '__main__':
     # Minimal demo: the movers (mover idx_c carries connection idx_c) rotate to the docking yaws at their start positions (rotation
     # points), pick up the MagBot from the station and transport products from the supply rack to the bin until the demo is interrupted
     # (Ctrl+C). More extensive demos are located in the MagBotSim_Solutions repository.
-    # start positions of the movers in connection order (rotation points) [m]
-    env = ReconfigurationTransportEnv(initial_mover_xy_pos=np.array([[0.72, 0.36], [0.24, 0.36]]))
+    env = ReconfigurationTransportEnv()
     num_cycles = 20
+
+    # start positions of the movers in connection order, derived from the tile layout: the rotation points nearest to the docked mover
+    # positions shifted to the center of the table (y). With the default layout: [[0.72, 0.36], [0.24, 0.36]] [m]
+    station = env.stations[0]
+    p_station = env.station_mover_poses[0]
+    table_xy_min, table_xy_max = env.table_xy_limits
+    start_targets = np.stack([p_station[:, 0], np.full(env.num_connections, 0.5 * (table_xy_min[1] + table_xy_max[1]))], axis=1)
+    start_dists = np.linalg.norm(env.rotation_points[np.newaxis, :, :] - start_targets[:, np.newaxis, :], axis=2)
+    env.reset_scene(mover_start_xy_pos=env.rotation_points[np.argmin(start_dists, axis=1)])
 
     # mover set poses (connection order): in the station, at the station entrances (145 mm along the entry axis of the station), 200 mm
     # in front of the entrances and at the start positions (with the docking yaws and with a yaw of 0)
-    station = env.stations[0]
-    p_station = env.station_mover_poses[0]
     p_entrance = p_station.copy()
     p_entrance[:, :2] += np.stack([np.zeros(env.num_movers), 0.145 * station.MOVER_ENTRY_SIGNS], axis=1) @ station.rotation_matrix_xy().T
     p_pre_station = p_entrance.copy()
@@ -1175,19 +1260,22 @@ if __name__ == '__main__':
     p_taken_out[:, :2] += station.rotation_matrix_xy() @ np.array([0.25, 0.0])
     magbot_station = env.get_magbot_setpose_from_mover_poses(mover_poses=p_station)[0]
     magbot_taken_out = env.get_magbot_setpose_from_mover_poses(mover_poses=p_taken_out)[0]
-    approach, supply, bin_pose = env.SUPPLY_APPROACH_PLATFORM_POSE, env.SUPPLY_PLATFORM_POSE, env.BIN_PLATFORM_POSE
+    approach, supply, bin_pose = env.supply_approach_platform_pose, env.supply_platform_pose, env.bin_platform_pose
     pick = supply.copy()
     pick[2] = env.PICK_PLATFORM_Z  # lift the product off the poles of the supply rack
     retract = pick.copy()
-    retract[1] = env.RETRACT_PLATFORM_Y  # pull the product out of the supply rack
+    retract[1] = env.retract_platform_y  # pull the product out of the supply rack
     bin_retract = bin_pose.copy()
-    bin_retract[1] = env.RETRACT_PLATFORM_Y
+    bin_retract[1] = env.retract_platform_y
     dump = bin_pose.copy()
     dump[3] = env.DUMP_PLATFORM_A_ROT  # tilt the platform towards the bin (mover a is at a rotation point)
 
     def move(start: np.ndarray, end: np.ndarray, magbot: bool = False, duration: float = 1.0, hold: float = 0.25) -> None:
-        """Move the movers (or the platform) linearly from start to end and hold the end pose."""
+        """Move the movers (or the platform) linearly from start to end and hold the end pose. The duration is extended for long moves
+        (max. (x,y) speed: 0.4 m/s), e.g. on larger tile layouts.
+        """
         dt = env.cycle_time * num_cycles
+        duration = max(duration, float(np.max(np.linalg.norm(np.reshape(end - start, (-1, end.shape[-1]))[:, :2], axis=1))) / 0.4)
         for s in np.concatenate([np.linspace(0.0, 1.0, int(duration / dt)), np.ones(int(hold / dt))]):
             setposes = start + s * (end - start)
             if magbot:

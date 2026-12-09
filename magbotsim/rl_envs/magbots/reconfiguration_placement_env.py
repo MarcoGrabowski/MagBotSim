@@ -61,6 +61,8 @@ class ReconfigurationPlacementEnv(ReconfigurationRLEnv):
         ``ReconfigurationEnv``), defaults to 0.001
     :param max_yaw_deviation: the maximum yaw deviation from the nearest multiple of 90 deg if a mover is not at a rotation point [rad]
         (see ``ReconfigurationEnv``), defaults to 10 deg
+    :param layout_tiles: the tile layout (see ``ReconfigurationEnv``), defaults to None, i.e. 4x3 tiles
+    :param tile_params: the mass and size of a tile (see ``ReconfigurationEnv``), defaults to None, i.e. the default tile
     :param num_cycles: the number of control cycles per step, defaults to 40
     :param render_every_cycle: whether to call ``render()`` after each integrator step, defaults to False
     :param v_max_xy: the maximum (x,y) set velocity of each mover [m/s], defaults to 2.0
@@ -90,6 +92,8 @@ class ReconfigurationPlacementEnv(ReconfigurationRLEnv):
         magbot_station_randomization_x_range: float = 0.005,
         rotation_tol: float = 0.001,
         max_yaw_deviation: float = np.deg2rad(10.0),
+        layout_tiles: np.ndarray | None = None,
+        tile_params: dict[str, Any] | None = None,
         num_cycles: int = 40,
         render_every_cycle: bool = False,
         v_max_xy: float = 2.0,
@@ -116,6 +120,8 @@ class ReconfigurationPlacementEnv(ReconfigurationRLEnv):
             magbot_station_randomization_x_range=magbot_station_randomization_x_range,
             rotation_tol=rotation_tol,
             max_yaw_deviation=max_yaw_deviation,
+            layout_tiles=layout_tiles,
+            tile_params=tile_params,
             num_cycles=num_cycles,
             render_every_cycle=render_every_cycle,
             v_max_xy=v_max_xy,
