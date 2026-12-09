@@ -1247,7 +1247,7 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
 
         return mover_pose_euler_d
 
-    def moverSetPose2GripperSetPose(self, mover_poses: np.ndarray) -> np.ndarray:
+    def moverSetPose2GripperSetPose(self, mover_poses: np.ndarray, c_turns: np.ndarray | int = 0) -> np.ndarray:
         """Calculate the gripper pose from the mover poses (forward kinematics), i.e. the inverse of ``gripperSetPose2MoverSetPose``.
         This method is vectorized and can therefore calculate gripper poses for multiple MagBots.
 
@@ -1258,15 +1258,27 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
             controllers, the compliance of the mechanism, and contacts.
 
         The mover c-rotations must be specified as continuous Euler angles, as returned by ``gripperSetPose2MoverSetPose``, i.e. they
-        must not be wrapped to (-pi, pi], e.g. as a result of a conversion from quaternions. The calculated gripper c-rotation is in
-        (-pi, pi]. The finger distance calibration must be available, i.e. ``update_cached_mujoco_data`` must have been called.
+        must not be wrapped to (-pi, pi], e.g. as a result of a conversion from quaternions. The finger distance calibration must be
+        available, i.e. ``update_cached_mujoco_data`` must have been called.
+
+        The gripper c-rotation is calculated from the mover positions, which determine it only up to full turns. Its full turns
+        (``c_turns``) must therefore be specified if it is not in (-pi, pi]: since the gear ratios between the mover c-rotations and the
+        gripper's b-rotation and finger are not exactly 1, mover poses of a gripper that is rotated by an additional full turn are
+        identical, but its b-rotation and finger distance differ. The x,y,z-position and the a-rotation are not affected.
 
         :param mover_poses: the mover poses (rotation specified as Euler angles (xyz) in rad). Shape: (num_samples,3,6)
             [:,0,:]: poses for the mover attached to connection 0; [:,1,:]: poses for the mover attached to connection 1;
             [:,2,:]: poses for the mover attached to connection 2
+        :param c_turns: the number of full turns of the gripper c-rotation, defaults to 0, i.e. the gripper c-rotation is in (-pi, pi].
+            Either a numpy array containing an individual integer value for each sample (shape: (num_samples,)) or a single integer
+            value. The calculated gripper c-rotation is in (-pi, pi] + 2*pi*c_turns, i.e. ``c_turns = round(c / (2*pi))`` for a gripper
+            c-rotation c.
         :return: the gripper poses (rotation specified as Euler angles (xyz) in rad). Shape: (num_samples,7)
             (representation: (x,y,z,a,b,c,finger_distance)). The 7th entry is the distance between the two finger pads in m.
         """
+        if not np.all(np.mod(c_turns, 1) == 0):
+            raise ValueError('[Gripper MagBot]: The number of full turns of the gripper c-rotation (c_turns) must be an integer.')
+
         p = self.magbot_params
         xy_m0 = mover_poses[:, 0, :2]
         xy_m1 = mover_poses[:, 1, :2]
@@ -1283,9 +1295,10 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
         y_p = 0.5 * (xy_m0[:, 1] + xy_m1[:, 1])
         z_p = p.z_b01 + p.z_t01 + np.sqrt(np.power(p.k_01, 2) - np.power(d_m01 / 2 - p.x_b01 - p.x_t01, 2))
 
-        # gripper rotations
+        # gripper rotations; the c-rotation must include its full turns, since b and the finger angle depend on the mover c-rotations
+        # relative to it
         a = -0.5 * (c_m0 / p.s_m0 - c_m1 / p.s_m1)
-        c = np.arctan2(xy_m1[:, 1] - y_p, xy_m1[:, 0] - x_p)
+        c = np.arctan2(xy_m1[:, 1] - y_p, xy_m1[:, 0] - x_p) + 2 * np.pi * np.asarray(c_turns)
         b = a - (c_m1 - c) / p.s_m1
 
         # gripper finger: finger (jaw) angle -> distance between the finger pads

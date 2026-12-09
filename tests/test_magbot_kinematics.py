@@ -91,6 +91,49 @@ def test_gripper_fk_single_sample(gripper_magbots):
     assert np.allclose(gripper_pose, gripper_pose_d)
 
 
+def test_gripper_roundtrip_full_turns(gripper_magbots):
+    """Verify the round trips IK -> FK and FK -> IK for gripper c-rotations beyond +/-pi, i.e. for a gripper rotated by several full
+    turns, if the full turns of the gripper c-rotation are specified (``c_turns``).
+    """
+    rng = np.random.default_rng(4)
+    z_m = 0.001
+    gripper_poses_d = _sample_gripper_poses(gripper_magbots.magbot_params, np.asarray(z_m), rng)
+    gripper_poses_d[:, 5] = rng.uniform(-3.0 * np.pi, 3.0 * np.pi, NUM_SAMPLES)  # c, incl. negative turns
+    c_turns = np.round(gripper_poses_d[:, 5] / (2.0 * np.pi)).astype(int)
+    assert np.any(c_turns != 0)
+
+    mover_poses = gripper_magbots.gripperSetPose2MoverSetPose(gripper_poses_d.copy(), z_m=z_m)
+    gripper_poses = gripper_magbots.moverSetPose2GripperSetPose(mover_poses, c_turns=c_turns)
+    mover_poses_rt = gripper_magbots.gripperSetPose2MoverSetPose(gripper_poses, z_m=z_m)
+
+    assert np.allclose(gripper_poses, gripper_poses_d, atol=1e-9)
+    assert np.allclose(mover_poses_rt, mover_poses, atol=1e-9)
+
+
+def test_gripper_fk_full_turn_changes_b_and_finger(gripper_magbots):
+    """Verify that the mover poses of a gripper rotated by a full turn only determine its b-rotation and finger distance if the
+    full turn is specified, and that the x,y,z-position and the a-rotation are not affected.
+    """
+    z_m, a = 0.001, -0.3
+    z = 0.19 + z_m + gripper_magbots.magbot_params.n * np.cos(a)  # platform height 0.19 m
+    gripper_pose_d = np.array([[0.48, 0.48, z, a, 0.2, 2.0 * np.pi, 0.01]])  # rotated by a full turn
+    mover_poses = gripper_magbots.gripperSetPose2MoverSetPose(gripper_pose_d.copy(), z_m=z_m)
+
+    gripper_pose = gripper_magbots.moverSetPose2GripperSetPose(mover_poses, c_turns=1)
+    gripper_pose_without_turn = gripper_magbots.moverSetPose2GripperSetPose(mover_poses)
+
+    assert np.allclose(gripper_pose, gripper_pose_d)
+    assert np.allclose(gripper_pose_without_turn[:, :4], gripper_pose_d[:, :4])
+    assert not np.isclose(np.angle(np.exp(1j * (gripper_pose_without_turn[0, 4] - gripper_pose_d[0, 4]))), 0.0, atol=1e-3)
+    assert not np.isclose(gripper_pose_without_turn[0, 6], gripper_pose_d[0, 6], atol=1e-4)
+
+
+def test_gripper_fk_c_turns_must_be_integer(gripper_magbots):
+    mover_poses = gripper_magbots.gripperSetPose2MoverSetPose(np.array([[0.48, 0.48, 0.3, -0.3, 0.0, 0.0, 0.01]]), z_m=0.001)
+    with pytest.raises(ValueError):
+        gripper_magbots.moverSetPose2GripperSetPose(mover_poses, c_turns=0.5)
+
+
 def test_gripper_finger_roundtrip(gripper_magbots):
     finger_distances = np.linspace(0.0, 0.02, NUM_SAMPLES)
     finger_angles = gripper_magbots.finger_distance_to_angle(finger_distances)
