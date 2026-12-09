@@ -14,15 +14,20 @@ General
       the other side is rotated by pi (``MOVER_YAW_OFFSETS``).
     - Static mode (``indices_mover_c0..c2`` / ``indices_mover_a/b``): the given movers are attached at initialization using the same
       mechanism; the behavior is unchanged.
-    - ``GripperMagBotsAPM4330.control_gripper()`` couples only the attached movers. The kinematic yaw of a connection without a mover is
-      held, i.e. a parked gripper no longer moves when free movers rotate. The mover c-rotation actuators of the Gripper MagBot are named
-      ``magbot_mover_actuator_c_{idx_mover}``, and the mover welds ``mover_weld_m{idx_mover}_c{idx_c}_{idx_magbot}``.
+    - ``GripperMagBotsAPM4330.control_gripper()`` and ``SixDPlatformMagBotsAPM4330.control_platform()`` couple only the attached movers
+      (shared implementation in ``MagBotMoverCoupling``). The kinematic yaw of a connection without a mover is held, i.e. a parked
+      MagBot no longer moves when free movers rotate. The mover c-rotation actuators of both MagBots are named
+      ``magbot_mover_actuator_c_{idx_mover}``, and the mover welds ``mover_weld_m{idx_mover}_c{idx_c}_{idx_magbot}``. The integral terms
+      of the mover c-rotation controllers (``integral_term``) are stored per mover.
+    - ``SixDPlatformMagBotsAPM4330.moverSetPose2PlatformSetPose()`` (forward kinematics) uses Euler angles only, like
+      ``platformSetPose2MoverSetPose()``.
 2. ``ReconfigurationEnv`` and its RL variants:
     - Support more movers than connections (``num_movers``). The movers are assigned to the connections at runtime when they pick up a
       rail mount (``connection_mover_indices``, ``connection_station_indices``). A mover is only attached if its adapter points in the
       direction of the rail mount (mover yaw within +/-90 deg of the docking yaw), since a mover rotated by pi fits through the jaws.
-    - The c-rotation of a mover attached to a Gripper MagBot is controlled by the MagBot, the c-rotations of all other movers by the
-      impedance controllers. The control is switched when a mover is attached or detached.
+    - The c-rotation of a mover attached to the MagBot (Gripper or 6D-Platform) is controlled by the MagBot, the c-rotations of all other
+      movers by the impedance controllers. The control is switched when a mover is attached or detached (also in
+      ``ReconfigurationTransportEnv``).
     - ``ReconfigurationRLEnv``: new observation layout (values per mover incl. a one-hot encoding of the attached connection, followed
       by values per connection), see ``_get_obs()``.
     - At initialization, the full model XML is saved next to ``reconfiguration_env.py``, e.g. ``reconfiguration_env_gripper.xml`` (see
@@ -41,7 +46,7 @@ General
       ``SUPPLY_PLATFORM_POSE``, ``BIN_PLATFORM_POSE``).
 5. Rotation limits in ``ReconfigurationEnv``, its RL variants and ``ReconfigurationTransportEnv``:
     - ``check_rotation_violation()`` checks the rotation limits of all movers in every cycle using ``check_mover_rotation()`` with the
-      default rotation points of the tiles (``get_tile_rotation_points()``). The tolerance and the max. yaw deviation can be configured
+      default rotation points of the tiles (``get_default_tile_rotation_points()``). The tolerance and the max. yaw deviation can be configured
       (``rotation_tol``, ``max_yaw_deviation``).
     - A rotation violation is treated like a collision: ``step()`` reports it in the info dict (``rotation_violation``) and skips the
       remaining cycles, and the RL variants penalize it (``reward_collision``) and terminate the episode.
@@ -51,7 +56,7 @@ General
 6. The demos of ``ReconfigurationEnv`` and ``ReconfigurationTransportEnv`` are reduced to minimal examples (one mover per connection,
    hard-coded start positions at rotation points).
 
-Pre-Release v1.4.0a5 (2026-11-17)
+Pre-Release v1.4.0a8 (2026-12-08)
 ---------------------------------
 
 General
@@ -65,11 +70,19 @@ General
 3. Added ``check_mover_rotation()`` and ``full_rotation_possible()`` to ``BasicMagBotEnv`` to check rotation limitations that some
    MagLev systems may have: a full 360° rotation is only possible within a tolerance ``tol`` around configurable rotation points
    (``rotation_points``). At all other positions, the yaw may deviate at most ``max_yaw_deviation`` (default: ±10°) from the nearest
-   multiple of 90°. By default, ``get_tile_rotation_points()`` provides one possible variant of such a limitation: the center,
-   corners, and edge midpoints of a tile, if the mover fully covers existing tiles there, i.e. not at the border of the tile
-   layout or next to absent tiles.
-   The rotation points can be specified via the ``rotation_points`` parameter of ``BasicMagBotEnv``, ``BasicMagBotSingleAgentEnv``,
-   and ``BasicMagBotMultiAgentEnv``.
+   multiple of 90°. By default, ``get_default_tile_rotation_points()`` provides one possible variant of such a limitation 
+   (Beckhoff XPlanar APS4322-0000-0000 tiles): the center, corners, and edge midpoints of a tile, if the mover fully covers existing tiles 
+   there, i.e. not at the border of the tile layout or next to absent tiles. The rotation points can be specified via the 
+   ``rotation_points`` parameter of ``BasicMagBotEnv``, ``BasicMagBotSingleAgentEnv``, and ``BasicMagBotMultiAgentEnv``.
+4. Improved the stability of 6D-Platform MagBots during platform C-axis rotation.
+5. Unified the coupling between mover rotation and end-effector motion across 6D-Platform and Gripper MagBots. Updated MagBot tutorial accordingly.
+6. Gripper MagBot: Improve integral windup and mover actuator assignment. Add validation for non-finite pose inputs and unequal connection gear ratios.
+7. Improve pushing environments:
+    - Add optional object-centric observations and precision bonuses
+    - Add HER-compatible goal-feature relabeling and a usage tutorial.
+    - Optimize mover control, collision checks, rectangle vertex calculations, and dynamics limiting.
+    - Prevent unintended changes to MuJoCo body positions.
+    - Fix object coverage calculations and reset goal initialization.
 
 Bug Fixes
 ^^^^^^^^^

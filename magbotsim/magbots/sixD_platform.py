@@ -9,6 +9,7 @@ from gymnasium import logger
 from magbotsim.utils import rotations_utils, mujoco_utils
 from magbotsim.stations.station_collision_proxies import StationCollisionProxies
 from magbotsim.magbots.mover_coupling import MagBotMoverCoupling
+from magbotsim.utils.rotations_utils import ContinuousYawExtractor
 
 
 class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
@@ -20,6 +21,7 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         alpha-rotation (around x-axis) of a platform, defaults to None
     :param indices_mover_b: static mode: a numpy array of shape (num_magbots,) containing all indices of movers controlling the
         beta-rotation (around y-axis) of a platform, defaults to None
+    :param cycle_time: the cycle time used in the BasicMagBotEnv (usually 1ms), defaults to 0.001
     :param station_proxies: the hidden collision proxies for the station switch, defaults to None. If specified, the rail mount and mover
         adapter meshes are visual-only, each rail mount gets a collision proxy and each mover adapter a rail rod (see
         ``StationCollisionProxies``), which is required to park the MagBot in stations. If None, the meshes collide as usual.
@@ -54,6 +56,7 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         num_movers: int,
         indices_mover_a: np.ndarray | None = None,
         indices_mover_b: np.ndarray | None = None,
+        cycle_time: float = 0.001,
         station_proxies: StationCollisionProxies | None = None,
     ) -> None:
         self.num_magbots = num_magbots
@@ -80,7 +83,6 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         self.gear_ratio_mover2platform_b = 0.131
         self.gear_ratio_platform2mover_a = 1 / self.gear_ratio_mover2platform_a
         self.gear_ratio_platform2mover_b = 1 / self.gear_ratio_mover2platform_b
-        self.KP = 100.0
 
         # max rot
         self.max_platform_rot_ab = np.deg2rad(14.0)  # rad
@@ -91,6 +93,13 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         self.platform_pose_site_names = [f'platform_pose_site_{idx_magbot}' for idx_magbot in range(0, self.num_magbots)]
         # slide joints of the MagBot bases (x, y)
         self.base_xy_joint_names = [(f'platform_x_{idx_magbot}', f'platform_y_{idx_magbot}') for idx_magbot in range(0, self.num_magbots)]
+
+        # couple mover rotation to platform rotations
+        self.cycle_time = cycle_time
+        self.Kp = 3.0
+        self.Ki = 0.1
+        self.Kd = 0.6
+        self.reset_yaw_extractor()
 
     def _update_cached_platform_site_ids(self, model: MjModel) -> None:
         """Update platform site ids.
@@ -114,23 +123,39 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
 
         self.platform_qpos_indices = platform_joint_adrs[:, np.newaxis] + np.arange(qpos_ndim)
 
-    def _update_cached_platform_ab_actuator_ids(self, model: MjModel) -> None:
+    def _update_cached_actuator_ids(self, model: MjModel) -> None:
         """Update actuator ids.
 
         :param model: mjModel of the MuJoCo environment
         """
+        # mover c-rotation actuators
+        self._update_cached_mover_actuator_ids(model)
+
+        # platform actuators
         self.platform_ab_actuator_ids = np.zeros((self.num_magbots, 2), dtype=np.int32)
         for idx_magbot in range(0, self.num_magbots):
             for idx_a, actuator_name in enumerate(self.platform_ab_actuator_names[idx_magbot]):
                 self.platform_ab_actuator_ids[idx_magbot, idx_a] = model.actuator(actuator_name).id
 
+    def reset_yaw_extractor(self) -> None:
+        """Reset the state of the coupling between the mover rotations and the platforms (continuous mover yaws and platform
+        c-rotations, kinematic connection yaws, integral terms). The state is initialized again in the next call of ``control_platform()``.
+        """
+        super().reset_yaw_extractor()
+        # the platform c-rotation is derived from an arctan2 and therefore has to be unwrapped, otherwise the platform a- and b-rotations,
+        # which are both derived from c, jump whenever c crosses +/-pi
+        self.platform_c_unwrapper = ContinuousYawExtractor(num_samples=self.num_magbots)
+
     def update_cached_mujoco_data(self, model: MjModel) -> None:
         """Update all cached information about MuJoCo objects, such as names and IDs.
 
-        :param model: mjModel of the MuJoCo environment
+        Also reset mover/platform yaw tracking and the integral controller term.
+        Call after rebuilding the MuJoCo model.
+
+        :param model: MuJoCo model containing the generated MagBots and actuators
         """
         # actuator IDs
-        self._update_cached_platform_ab_actuator_ids(model)
+        self._update_cached_actuator_ids(model)
         # platform A,B rot
         self._update_cached_platform_qpos_indices(model)
         # platform site IDs
@@ -142,83 +167,61 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         for idx_magbot in range(0, self.num_magbots):
             body_name = f'6D_platform_magbot_{idx_magbot}'
             self.magbot_masses[idx_magbot] = model.body(body_name).subtreemass[0]
+        # update yaw estimator
+        self.reset_yaw_extractor()
 
-    def _calculate_corrective_torque_platform_rot(
-        self, mover_quat: np.ndarray, platform_joint_quat: np.ndarray, platform_c_rot: np.ndarray, is_a_rot: bool
-    ) -> np.ndarray:
-        """Calculate the corrective torque that needs to be applied to the platform, so that it rotates together with a mover. This method
-        is vectorized and can therefore calculate corrective torques for multiple MagBots.
+    def _get_magbot_c_rotations(self, xy_connections: np.ndarray) -> np.ndarray:
+        """Return the platform c-rotations resulting from the positions of the connections, i.e. the direction from the center between
+        the two connections to connection 0 (mover b).
 
-        :param mover_quat: a numpy array of shape (num_samples, 4) containing the rotations of the movers
-            (quaternion representation (w,x,y,z))
-        :param platform_joint_quat: a numpy array of shape (num_samples, 4) containing the current rotation of the
-            (quaternion representation (w,x,y,z)).
-        :param platform_c_rot: the current c rotation of the platform specified as a numpy array of shape (num_samples,)
-        :param is_a_rot: whether to calculate the corrective torque for the platform's a (rot around x-axis) or b (rot around y-axis)
-            rotation. This parameter influences the gear ratio.
-        :return: a numpy array of shape (num_samples,) containing the corrective torques
+        :param xy_connections: the (x,y) positions of the connections. Shape: (num_magbots,2,2)
+        :return: the platform c-rotations in (-pi, pi] [rad]. Shape: (num_magbots,)
         """
-        assert mover_quat.shape[1] == 4
-        assert platform_joint_quat.shape[1] == 4
+        xy_b = xy_connections[:, 0]
+        xy_p = 0.5 * (xy_b + xy_connections[:, 1])
+        return np.arctan2(xy_b[:, 1] - xy_p[:, 1], xy_b[:, 0] - xy_p[:, 0])
 
-        mover_euler = rotations_utils.vec_quat2euler(mover_quat)
-        platform_joint_euler = rotations_utils.vec_quat2euler(platform_joint_quat)
-
-        if is_a_rot:
-            gear_ratio = self.gear_ratio_mover2platform_a
-            idx_platform_euler = 0
-        else:
-            # b rot
-            gear_ratio = self.gear_ratio_mover2platform_b
-            idx_platform_euler = 1
-
-        # the difference between mover and platform c-rotation is wrapped to (-pi, pi], which is valid as long as the platform rotations
-        # are within the mechanical limits (see moverSetPose2PlatformSetPose)
-        rel_c_rot = np.angle(np.exp(1j * (mover_euler[:, 2] - platform_c_rot)))
-        rot_error = platform_joint_euler[:, idx_platform_euler] - np.maximum(
-            np.minimum(gear_ratio * rel_c_rot, self.max_platform_rot_ab), -self.max_platform_rot_ab
-        )
-        torque = -self.KP * rot_error
-        return torque
-
-    def control_platform_ab_rot(
-        self, model: MjModel, data: MjData, mover_a_quats: np.ndarray, mover_b_quats: np.ndarray, indices_magbots: np.ndarray | None = None
+    def control_platform(
+        self, model: MjModel, data: MjData, mover_poses_d: np.ndarray, current_mover_qpos: np.ndarray, current_mover_qvels: np.ndarray
     ) -> None:
-        """Couple the rotations around the z-axes of the movers with the platform's a and b rotations. This method is vectorized
+        """Couple the rotations around the z-axes of the attached movers with the platform's a and b rotations. This method is vectorized
         and can therefore couple the rotations for multiple MagBots.
+
+        The platform a- and b-rotations are derived from the kinematic connection yaws, i.e. the continuous yaws of the attached movers
+        (minus the yaw offset of the mover, see ``MagBotMoverCoupling``). The kinematic yaw of a connection without a mover (e.g. a rail
+        mount parked in a station) is held, i.e. a parked platform does not tilt. The c-rotations of the attached movers are controlled by
+        a PID controller, whereas the c-rotation actuators of all other movers are set to zero.
+
+        If a mover is attached at runtime (``attach_mover()``), its continuous yaw and its set yaw are aligned with the kinematic
+        connection yaw by multiples of 2*pi, i.e. the mover set yaw can be specified as wrapped angle until the mover is attached, but must
+        be continuous afterwards (e.g. as returned by ``platformSetPose2MoverSetPose``).
 
         :param model: mjModel of the MuJoCo environment
         :param data: mjData of the MuJoCo environment
-        :param mover_a_quats: current rotations of the movers (represented as quaternions (w,x,y,z)) that control the platform's
-            alpha-rotation. Shape: (num_indices, 4)
-        :param mover_b_quats: current rotations of the movers (represented as quaternions (w,x,y,z)) that control the platform's
-            beta-rotation. Shape: (num_indices, 4)
-        :param indices_magbots: the indices of the MagBots to control, defaults to None. If None, all MagBots are controlled.
-            Shape: (num_indices,)
+        :param mover_poses_d: the desired mover poses (rotation specified as Euler angles (xyz) in rad), [idx_mover,:]: pose of mover
+            idx_mover. Only the poses of the attached movers are used. Shape: (num_movers,6)
+        :param current_mover_qpos: the current qpos of all movers (rotation specified as quaternion [w,x,y,z]). Shape: (num_movers,7)
+        :param current_mover_qvels: the current qvel of all movers. Shape: (num_movers,6)
         """
-        if indices_magbots is None:
-            indices_magbots = np.arange(0, self.num_magbots, 1)
-        # get current platform pose
-        if not hasattr(self, 'platform_qpos_indices'):
-            self._update_cached_platform_qpos_indices(model)
-
-        platform_joint_quats = data.qpos[self.platform_qpos_indices[indices_magbots, :]]
-        platform_c_rot = rotations_utils.vec_quat2euler(self.get_platform_pose(model, data, indices_magbots=indices_magbots)[:, 3:])[:, 2]
-
-        # calculate corrective torques
-        torques_a = self._calculate_corrective_torque_platform_rot(
-            mover_quat=mover_a_quats, platform_joint_quat=platform_joint_quats, platform_c_rot=platform_c_rot, is_a_rot=True
-        )
-        torques_b = self._calculate_corrective_torque_platform_rot(
-            mover_quat=mover_b_quats, platform_joint_quat=platform_joint_quats, platform_c_rot=platform_c_rot, is_a_rot=False
-        )
-
-        # apply corrective torques
         if not hasattr(self, 'platform_ab_actuator_ids'):
-            self._update_cached_platform_ab_actuator_ids(model)
+            self._update_cached_actuator_ids(model)
+        if len(mover_poses_d.shape) > 2:
+            mover_poses_d = mover_poses_d.reshape((-1, 6))
 
-        data.ctrl[self.platform_ab_actuator_ids[indices_magbots, 0]] = torques_a
-        data.ctrl[self.platform_ab_actuator_ids[indices_magbots, 1]] = torques_b
+        # kinematic connection yaws, connection order [b, a]
+        _, xy_connections = self._update_connection_yaws(data=data, mover_poses_d=mover_poses_d, current_mover_qpos=current_mover_qpos)
+        assert self.connection_yaws is not None
+
+        # platform rotations
+        c = self.platform_c_unwrapper.update_from_angle(self._get_magbot_c_rotations(xy_connections))
+        a = self.gear_ratio_mover2platform_a * (c - self.connection_yaws[:, 1])
+        b = self.gear_ratio_mover2platform_b * (c - self.connection_yaws[:, 0])
+
+        data.ctrl[self.platform_ab_actuator_ids[:, 0]] = -a  # Joint x-axis points opposite to platform x-axis
+        data.ctrl[self.platform_ab_actuator_ids[:, 1]] = -b  # Joint y-axis points opposite to platform y-axis
+
+        # set mover c pose (attached movers), the c-rotations of all other movers are not controlled by the MagBot
+        self._control_attached_mover_yaws(data=data, mover_poses_d=mover_poses_d, current_mover_qvels=current_mover_qvels)
 
     def generate_magbot_xml_strings(
         self, initial_pos_xyz_mover_b: np.ndarray, custom_model_xml_strings: dict | None, initial_yaw: np.ndarray | None = None
@@ -622,7 +625,8 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         return custom_model_xml_strings
 
     def _mover_adapter_xml_str(self, idx_mover: int, adapter_yaw: float) -> str:
-        """Generate the XML string of the mover adapter, which is added to the mover body.
+        """Generate the XML string of the mover adapter (incl. the site of the mover c-rotation actuator), which is added to the mover
+        body.
 
         :param idx_mover: the index of the mover
         :param adapter_yaw: the yaw of the adapter in the mover frame [rad]
@@ -632,6 +636,7 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         contact_attr = ' contype="0" conaffinity="0"' if self.station_proxies is not None else ''
         rail_rod = '' if self.station_proxies is None else '\n' + self.station_proxies.rail_rod_xml_str(body_name=f'm_{idx_mover}_rail_rod')
         lines = [
+            f'\t\t\t<site name="site_m_{idx_mover}" pos="0 0 0"/>',
             f'\n\t\t\t<body name="m_{idx_mover}_rail" pos="0 0 0.006" gravcomp="1" euler="0 0 {adapter_yaw:.9f}">',
             f'\t\t\t\t<geom name="m_{idx_mover}_to_mount_geom" type="mesh" mesh="mover_adapter" mass="0.065" pos="0 0 0" '
             f'material="green"{contact_attr}/>',
@@ -641,25 +646,28 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         ]
         return '\n'.join(lines)
 
-    def generate_platform_abRot_actuator_xml_strings(self) -> str:
-        """Generate MuJoCo XML strings for the a,b-rot platform actuators of all 6D-Platform MagBots.
+    def generate_actuator_xml_strings(self) -> str:
+        """Generate MuJoCo XML strings for the c-rot actuators of the movers (all movers with a mover adapter) and the a,b-rot platform
+        actuators of all 6D-Platform MagBots.
 
         :return: the MuJoCo XML actuator string (start <actuator> and end '</actuator>' are not included)
         """
         self.platform_ab_actuator_names = []
-        actuator_str_list = []
+        # mover c-rotation actuators of all movers that can carry a rail mount
+        actuator_str_list = self._mover_actuator_xml_lines()
 
+        # platform actuators
         for idx_magbot in range(0, self.num_magbots):
-            current_actuator_names = [f'platform_actuator_rot_a_{idx_magbot}', f'platform_actuator_rot_b_{idx_magbot}']
+            current_actuator_names = [f'platform_actuator_a_{idx_magbot}', f'platform_actuator_b_{idx_magbot}']
             self.platform_ab_actuator_names.append(current_actuator_names)
-            actuator_str_list.append(f'\n\t\t<!-- platform A,B rot actuators MagBot {idx_magbot} -->')
+            actuator_str_list.append(f'\n\t\t<!-- platform A,B actuators 6D-Platform MagBot {idx_magbot} -->')
             actuator_str_list.append(
-                f'\t\t<general name="{current_actuator_names[0]}" joint="ball_socket_joint_{idx_magbot}" gear="1 0 0" ctrlrange="-1 1" '
-                'ctrllimited="true"/>'
+                f'\t\t<position name="{current_actuator_names[0]}" joint="ball_socket_joint_{idx_magbot}" gear="1 0 0" dampratio="1" '
+                f'kp="100" ctrlrange="-{self.max_platform_rot_ab} {self.max_platform_rot_ab}" ctrllimited="true"/>'
             )
             actuator_str_list.append(
-                f'\t\t<general name="{current_actuator_names[1]}" joint="ball_socket_joint_{idx_magbot}" gear="0 1 0" ctrlrange="-1 1" '
-                'ctrllimited="true"/>'
+                f'\t\t<position name="{current_actuator_names[1]}" joint="ball_socket_joint_{idx_magbot}" gear="0 1 0" dampratio="1" '
+                f'kp="100" ctrlrange="-{self.max_platform_rot_ab} {self.max_platform_rot_ab}" ctrllimited="true"/>'
             )
 
         actuator_xml_str = '\n'.join(actuator_str_list)
@@ -676,9 +684,13 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         :return: the desired mover distances. Shape: (num_samples,) or (num_samples,1) depending on the input shapes
         """
         assert platform_z_d.shape == mover_z_d.shape
-        mover_dist_d = 2 * (
-            self.mover_dist_offset_m + np.sqrt(self.link_length_m**2 - np.power((platform_z_d - mover_z_d - self.platform_z_offset_m), 2))
-        )
+
+        height_d = platform_z_d - mover_z_d - self.platform_z_offset_m
+        sqrt_argument = self.link_length_m**2 - np.power(height_d, 2)
+        if np.any(height_d < 0) or not np.all(np.isfinite(sqrt_argument)) or np.any(sqrt_argument < 0):
+            raise ValueError('[6D Platform MagBot]: Desired platform height is outside the valid linkage range.')
+
+        mover_dist_d = 2 * (self.mover_dist_offset_m + np.sqrt(sqrt_argument))
         mask_less_than_min = mover_dist_d < self.min_dist_movers_m
         mask_greater_than_max = mover_dist_d > self.max_dist_movers_m
 
@@ -712,18 +724,14 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         mover_dist = np.clip(mover_dist, self.min_dist_movers_m, self.max_dist_movers_m)
         return mover_z + self.platform_z_offset_m + np.sqrt(self.link_length_m**2 - np.power(mover_dist / 2 - self.mover_dist_offset_m, 2))
 
-    def platformSetPose2MoverSetPose(
-        self, platform_pose_d: np.ndarray, mover_z_d: np.ndarray | float, use_euler: bool = False
-    ) -> np.ndarray:
+    def platformSetPose2MoverSetPose(self, platform_pose_d: np.ndarray, mover_z_d: np.ndarray | float) -> np.ndarray:
         """Calculate the desired mover pose from a desired platform pose. This method is vectorized and can therefore calculate desired
         mover poses for multiple MagBots.
 
         :param platform_pose_d: the desired platform poses (rotation specified as Euler angles (xyz) in rad). Shape: (num_samples,6)
         :param mover_z_d: the desired mover z-pos (corresponds to the distance between the tile surface and the bottom of a mover).
             Can be a numpy array of shape (num_samples,) or a single float value (similar position for all movers).
-        :param use_euler: whether to use quaternions (w,x,y,z) or euler angles (xyz) to represent the desired mover rotations, defaults
-            to False
-        :return: the desired mover poses. Shape: if ``use_euler==True``: (num_samples,2,6), else: (num_samples,2,7).
+        :return: the desired mover poses. Shape: (num_samples,2,6)
             [:,0,:]: poses for the mover that controls the platform's alpha-rotation; [:,1,:]: poses for the mover that controls the
             platform's beta-rotation
         """
@@ -737,12 +745,11 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         mover_dist_d = self.platformZPos2MoverDist(platform_z_d=platform_pose_d[:, 2], mover_z_d=mover_z_d)
 
         # ensure max platform rot
-        platform_pose_d[:, 3] = np.maximum(np.minimum(platform_pose_d[:, 3], self.max_platform_rot_ab), -self.max_platform_rot_ab)
-        platform_pose_d[:, 4] = np.maximum(np.minimum(platform_pose_d[:, 4], self.max_platform_rot_ab), -self.max_platform_rot_ab)
+        platform_ab_d = np.clip(platform_pose_d[:, 3:5], -self.max_platform_rot_ab, self.max_platform_rot_ab)
 
         # calculate desired mover C rotation
-        mover_pose_euler_d[:, 0, 5] = (-1) * self.gear_ratio_platform2mover_a * platform_pose_d[:, 3] + platform_pose_d[:, 5]
-        mover_pose_euler_d[:, 1, 5] = (-1) * self.gear_ratio_platform2mover_b * platform_pose_d[:, 4] + platform_pose_d[:, 5]
+        mover_pose_euler_d[:, 0, 5] = (-1) * self.gear_ratio_platform2mover_a * platform_ab_d[:, 0] + platform_pose_d[:, 5]
+        mover_pose_euler_d[:, 1, 5] = (-1) * self.gear_ratio_platform2mover_b * platform_ab_d[:, 1] + platform_pose_d[:, 5]
 
         # calculate x-positions of the movers
         mover_pose_euler_d[:, 0, 0] = platform_pose_d[:, 0] - (mover_dist_d / 2) * np.cos(platform_pose_d[:, 5])
@@ -752,18 +759,9 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         mover_pose_euler_d[:, 0, 1] = platform_pose_d[:, 1] - (mover_dist_d / 2) * np.sin(platform_pose_d[:, 5])
         mover_pose_euler_d[:, 1, 1] = platform_pose_d[:, 1] + (mover_dist_d / 2) * np.sin(platform_pose_d[:, 5])
 
-        if not use_euler:
-            # euler2quat
-            mover_pose_quat_d = np.zeros((num_samples, 2, 7))
-            mover_pose_quat_d[:, :, :3] = mover_pose_euler_d[:, :, :3]
-            mover_pose_quat_d[:, :, 3:] = rotations_utils.vec_euler2quat(mover_pose_euler_d[:, :, 3:].reshape((-1, 3))).reshape(
-                (num_samples, 2, 4)
-            )
-            return mover_pose_quat_d
-        else:
-            return mover_pose_euler_d
+        return mover_pose_euler_d
 
-    def moverSetPose2PlatformSetPose(self, mover_poses: np.ndarray, use_euler: bool = False) -> np.ndarray:
+    def moverSetPose2PlatformSetPose(self, mover_poses: np.ndarray) -> np.ndarray:
         """Calculate the platform pose from the mover poses (forward kinematics), i.e. the inverse of ``platformSetPose2MoverSetPose``.
         This method is vectorized and can therefore calculate platform poses for multiple MagBots.
 
@@ -778,21 +776,14 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         maximum possible mover distances, and the platform's a- and b-rotations are clipped to the maximum platform rotation
         (``max_platform_rot_ab``). The calculated platform c-rotation is in (-pi, pi].
 
-        :param mover_poses: the mover poses. Shape: if ``use_euler==True``: (num_samples,2,6) (rotation specified as Euler angles (xyz)
-            in rad), else: (num_samples,2,7) (rotation specified as quaternions (w,x,y,z)).
+        :param mover_poses: the mover poses (rotation specified as Euler angles (xyz) in rad). Shape: (num_samples,2,6)
             [:,0,:]: poses for the mover that controls the platform's alpha-rotation; [:,1,:]: poses for the mover that controls the
             platform's beta-rotation
-        :param use_euler: whether the mover rotations are represented as quaternions (w,x,y,z) or euler angles (xyz), defaults
-            to False
         :return: the platform poses (rotation specified as Euler angles (xyz) in rad). Shape: (num_samples,6)
             (representation: (x,y,z,a,b,c))
         """
         num_samples = mover_poses.shape[0]
-
-        if use_euler:
-            c_m = mover_poses[:, :, 5]
-        else:
-            c_m = rotations_utils.vec_quat2euler(mover_poses[:, :, 3:].reshape((-1, 4)))[:, 2].reshape((num_samples, 2))
+        c_m = mover_poses[:, :, 5]
 
         xy_m_a = mover_poses[:, 0, :2]
         xy_m_b = mover_poses[:, 1, :2]
@@ -816,25 +807,6 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         platform_pose[:, 4] = np.clip(-self.gear_ratio_mover2platform_b * rel_c_m_b, -self.max_platform_rot_ab, self.max_platform_rot_ab)
 
         return platform_pose
-
-    def get_mover_quats_from_rail_mounts(self, data: MjData) -> np.ndarray:
-        """Return the mover rotations that correspond to the current rail mount rotations, i.e. the rotations of the movers if they were
-        attached to the rail mounts (the mover welds align the rail mounts with the mover adapters). Unlike the real mover rotations,
-        these rotations are also valid if the movers are detached from the MagBot, e.g. if the rail mounts are held by a station. Only
-        the rotation about the z-axis is considered. Requires ``update_cached_mujoco_data()``.
-
-        :param data: mjData of the MuJoCo environment
-        :return: the mover rotations (quaternions (w,x,y,z)). Shape: (num_magbots,2,4). [:,0,:]: mover that controls the platform's
-            alpha-rotation (attached to rail mount 1); [:,1,:]: mover that controls the platform's beta-rotation (attached to rail mount 0)
-        """
-        xmat = data.xmat[self.rail_mount_body_ids].reshape((self.num_magbots, self.NUM_CONNECTIONS, 3, 3))
-        rail_mount_yaws = np.arctan2(xmat[:, :, 1, 0], xmat[:, :, 0, 0])
-        # mover a: rail mount 1 is rotated like the mover; mover b: rail mount 0 is rotated by pi relative to the mover
-        mover_yaws = np.stack([rail_mount_yaws[:, 1], rail_mount_yaws[:, 0] + np.pi], axis=1)
-        quats = np.zeros((self.num_magbots, 2, 4))
-        quats[:, :, 0] = np.cos(0.5 * mover_yaws)
-        quats[:, :, 3] = np.sin(0.5 * mover_yaws)
-        return quats
 
     def get_platform_pose(self, model: MjModel, data: MjData, indices_magbots: np.ndarray) -> np.ndarray:
         """Get the current pose of a MagBot's platform (measured at the center of the platform's surface). This method is vectorized

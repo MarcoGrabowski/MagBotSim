@@ -35,19 +35,20 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
     (mover b) and connection 1 (rail mount 1) to the mover that controls the alpha-rotation (mover a), see
     ``SixDPlatformMagBotsAPM4330``. The mover docked at connection 1 is rotated by pi (see ``MOVER_YAW_OFFSETS``).
 
-    The movers are controlled by impedance controllers (all DoFs). The platform a,b-rotations result from the rail mount rotations,
-    which are held by the movers or by the station.
+    The movers are controlled by impedance controllers. The c-rotation of a mover attached to a connection of the MagBot is controlled by
+    the MagBot (coupling of the mover rotations with the platform rotations, see ``SixDPlatformMagBotsAPM4330.control_platform()``), the
+    c-rotations of all other movers by the impedance controllers. The rotation control is switched when a mover is attached or detached.
 
     At initialization, the full model XML (``model_xml_str``) is saved next to this script (``reconfiguration_transport_env.xml``, see
     ``model_xml_path``), e.g. to inspect the generated model or to load it in the MuJoCo viewer. The file is overwritten by every new
     environment instance.
 
     The rotation limits of the MagLev system are checked in every cycle (see ``check_rotation_violation()``): a full rotation of a mover
-    around the z-axis is only possible within ``rotation_tol`` of one of the default rotation points (``get_tile_rotation_points()``, i.e.
-    the centers, corners and edge midpoints of the tiles that are surrounded by tiles). At all other positions, the yaw of a mover may
-    deviate at most ``max_yaw_deviation`` from the nearest multiple of 90 deg. Thus, the movers rotate to the docking yaws at rotation
-    points, and the platform is tilted at the bin with mover a (alpha-rotation) at a rotation point, since the platform a,b-rotations
-    rotate movers a and b. A rotation violation is treated like a collision.
+    around the z-axis is only possible within ``rotation_tol`` of one of the default rotation points
+    (``get_default_tile_rotation_points()``, i.e. the centers, corners and edge midpoints of the tiles that are surrounded by tiles). At all
+    other positions, the yaw of a mover may deviate at most ``max_yaw_deviation`` from the nearest multiple of 90 deg. Thus, the movers
+    rotate to the docking yaws at rotation points, and the platform is tilted at the bin with mover a (alpha-rotation) at a rotation point,
+    since the platform a,b-rotations rotate movers a and b. A rotation violation is treated like a collision.
 
     ``step()`` returns an info dictionary that contains the collision types and the product events (all bool):
 
@@ -94,8 +95,9 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         '\t<option timestep="0.001" cone="elliptic" jacobian="dense" gravity="0 0 -9.81" '
         'integrator="implicitfast"><flag diagexact="enable"/></option>'
     )
-    # joint mask of the impedance controllers: all DoFs (the movers attached to a 6D-Platform MagBot control their c-rotation themselves)
-    JOINT_MASK = np.array([1, 1, 1, 1, 1, 1])
+    # joint masks of the impedance controllers: all DoFs, or all DoFs except the c-rotation (mover attached to the MagBot)
+    JOINT_MASK_FREE = np.array([1, 1, 1, 1, 1, 1])
+    JOINT_MASK_ATTACHED = np.array([1, 1, 1, 1, 1, 0])
 
     # supply rack, product and bin of SixDPlatformMagBotApplicationExampleEnv. All z-positions are shifted by the difference between the
     # top of the profile frame (0.065 m) and the top of the extrusions of the application example (0.06 m), so that the rack and the bin
@@ -181,7 +183,10 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         # hidden collision proxies of the rail mounts and the station pins
         self.station_proxies = StationCollisionProxies(tol=station_proxy_tol)
         self.magbots = SixDPlatformMagBotsAPM4330(
-            num_magbots=self.num_magbots, num_movers=mover_count, station_proxies=self.station_proxies
+            num_magbots=self.num_magbots,
+            num_movers=mover_count,
+            cycle_time=0.001,  # timestep of the MuJoCo model (see OPTION_XML_STR)
+            station_proxies=self.station_proxies,
         )
 
         # initial mover positions (movers free on the table); None: sampled in reset_scene()
@@ -225,13 +230,15 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
 
         # impedance controllers (all DoFs, i.e. actuators for all DoFs are generated)
         # the rotational damping is computed from the rotational inertia of the movers, which keeps the controller stable regardless of
-        # whether a mover carries the MagBot or not, i.e. the same rotational stiffness can be used in both cases
+        # whether a mover carries the MagBot or not, i.e. the same rotational stiffness can be used in both cases. The c-rotations of the
+        # movers attached to the MagBot are controlled by the MagBot, i.e. the c-rotation is removed from the joint mask while a mover is
+        # attached (see _set_mover_rotation_control()).
         self.impedance_controllers = [
             MoverImpedanceController(
                 model=self.model,
                 mover_joint_name=self.mover_joint_names[mover_idx],
                 mover_half_height=self.mover_size[mover_idx, 2],
-                joint_mask=self.JOINT_MASK.copy(),
+                joint_mask=self.JOINT_MASK_FREE.copy(),
                 translational_stiffness=np.array([5000.0, 5000.0, 10.0]),
                 rotational_stiffness=np.array([5.0, 5.0, 5.0]),
             )
@@ -276,8 +283,19 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         """
         return np.array([NO_INDEX if attachment is None else attachment[1] for attachment in self.magbots.get_mover_attachments()])
 
+    def _set_mover_rotation_control(self, idx_mover: int, attached: bool) -> None:
+        """Switch the control of the c-rotation of a mover: the c-rotation of a mover attached to the MagBot is controlled by the MagBot,
+        the c-rotations of all other movers by the impedance controllers.
+
+        :param idx_mover: the index of the mover
+        :param attached: whether the mover is attached to a connection
+        """
+        joint_mask = self.JOINT_MASK_ATTACHED if attached else self.JOINT_MASK_FREE
+        self.impedance_controllers[idx_mover].set_joint_mask(joint_mask.copy(), data=self.data)
+
     def _attach_mover(self, idx_mover: int, idx_magbot: int, idx_c: int) -> None:
-        """Pick up a parked rail mount, i.e. weld the rail mount to the mover instead of the station.
+        """Pick up a parked rail mount, i.e. weld the rail mount to the mover instead of the station and switch the rotation control of
+        the mover.
 
         :param idx_mover: the index of the mover
         :param idx_magbot: the index of the MagBot
@@ -288,9 +306,11 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         self.data.eq_active[self.eq_ids_station_weld[idx_magbot, idx_c, idx_station]] = False
         self.magbots.attach_mover(data=self.data, idx_mover=idx_mover, idx_magbot=idx_magbot, idx_c=idx_c)
         self.connection_station_indices[idx_magbot, idx_c] = NO_INDEX
+        self._set_mover_rotation_control(idx_mover=idx_mover, attached=True)
 
     def _detach_mover(self, idx_magbot: int, idx_c: int, idx_station: int) -> None:
-        """Put back a carried rail mount, i.e. weld the rail mount to the station (in its current pose) instead of the mover.
+        """Put back a carried rail mount, i.e. weld the rail mount to the station (in its current pose) instead of the mover and switch the
+        rotation control of the mover.
 
         :param idx_magbot: the index of the MagBot
         :param idx_c: the index of the connection (the rail mount must be carried by a mover)
@@ -298,8 +318,9 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         """
         self._set_station_weld_relpose(idx_magbot=idx_magbot, idx_c=idx_c, idx_station=idx_station)
         self.data.eq_active[self.eq_ids_station_weld[idx_magbot, idx_c, idx_station]] = True
-        self.magbots.detach_mover(data=self.data, idx_magbot=idx_magbot, idx_c=idx_c)
+        idx_mover = self.magbots.detach_mover(data=self.data, idx_magbot=idx_magbot, idx_c=idx_c)
         self.connection_station_indices[idx_magbot, idx_c] = idx_station
+        self._set_mover_rotation_control(idx_mover=idx_mover, attached=False)
 
     ###################################################
     # Model                                           #
@@ -421,8 +442,8 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
             actuator_lines = ['\n\n\t<actuator>']
             for idx_mover in range(0, self.num_movers):
                 actuator_lines.append(self.impedance_controllers[idx_mover].generate_actuator_xml_string(idx_mover=idx_mover))
-            # MagBot platform a,b rot actuators
-            actuator_lines.append(self.magbots.generate_platform_abRot_actuator_xml_strings())
+            # MagBot platform a,b rot and mover c actuators
+            actuator_lines.append(self.magbots.generate_actuator_xml_strings())
             # join
             actuator_lines.append('\n\t</actuator>')
             # station welds of the rail mounts (inactive at the beginning, switched by _update_equality_constraints())
@@ -582,6 +603,9 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
                 idx_station = self.connection_station_indices[idx_magbot, idx_c]
                 self._set_station_weld_relpose(idx_magbot=idx_magbot, idx_c=idx_c, idx_station=idx_station)
                 self.data.eq_active[self.eq_ids_station_weld[idx_magbot, idx_c, idx_station]] = True
+        # all movers are free, i.e. their rotations are controlled by the impedance controllers
+        for idx_mover in range(0, self.num_movers):
+            self._set_mover_rotation_control(idx_mover=idx_mover, attached=False)
 
         # mover start positions (movers free on the table)
         if mover_start_xy_pos is None:
@@ -812,7 +836,7 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
     def check_rotation_violation(self, add_qpos_noise: bool = True) -> bool:
         """Check whether any mover violates the rotation limits of the MagLev system (see ``BasicMagBotEnv.check_mover_rotation()``):
         a full rotation around the z-axis is only possible within ``rotation_tol`` of one of the default rotation points
-        (``rotation_points``, see ``get_tile_rotation_points()``). At all other positions, the yaw of a mover may deviate at most
+        (``rotation_points``, see ``get_default_tile_rotation_points()``). At all other positions, the yaw of a mover may deviate at most
         ``max_yaw_deviation`` from the nearest multiple of 90 deg.
 
         :param add_qpos_noise: whether to add Gaussian noise to the qpos of the movers, defaults to True, since it would also occur in a
@@ -1015,7 +1039,7 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         """
         # [a, b] -> connection order [b, a] (the platform set poses are copied, since they are clipped in-place)
         mover_poses = self.magbots.platformSetPose2MoverSetPose(
-            platform_pose_d=magbot_setposes.copy(), mover_z_d=float(self.initial_mover_zpos), use_euler=True
+            platform_pose_d=magbot_setposes.copy(), mover_z_d=float(self.initial_mover_zpos)
         )[:, ::-1].copy()
         mover_poses[:, :, 5] += self.magbots.MOVER_YAW_OFFSETS[np.newaxis, :]
         return mover_poses.reshape((-1, 6))
@@ -1031,14 +1055,19 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         mover_poses = mover_poses.reshape((self.num_magbots, self.num_connections, 6)).copy()
         mover_poses[:, :, 5] -= self.magbots.MOVER_YAW_OFFSETS[np.newaxis, :]
         # connection order [b, a] -> [a, b]
-        return self.magbots.moverSetPose2PlatformSetPose(mover_poses=mover_poses[:, ::-1], use_euler=True)
+        return self.magbots.moverSetPose2PlatformSetPose(mover_poses=mover_poses[:, ::-1])
 
-    def _control_magbot(self) -> None:
-        """Couple the MagBot mechanics with the rail mounts (platform a,b-rotations)."""
-        # the platform a,b-rotations result from the rail mount rotations, which are held by the movers or by the station
-        mover_quats = self.magbots.get_mover_quats_from_rail_mounts(data=self.data)
-        self.magbots.control_platform_ab_rot(
-            model=self.model, data=self.data, mover_a_quats=mover_quats[:, 0], mover_b_quats=mover_quats[:, 1]
+    def _control_magbot(self, mover_setposes: np.ndarray) -> None:
+        """Couple the MagBot mechanics with the attached movers (platform a,b-rotations).
+
+        :param mover_setposes: the desired mover poses (numpy array of shape (num_movers, 6) using Euler angles (xyz) in rad)
+        """
+        self.magbots.control_platform(
+            model=self.model,
+            data=self.data,
+            mover_poses_d=mover_setposes,
+            current_mover_qpos=self.get_mover_qpos(mover_names=self.mover_names, add_noise=False),
+            current_mover_qvels=self.get_mover_qvel(mover_names=self.mover_names, add_noise=False),
         )
 
     def _apply_mover_controls(self, mover_setposes: np.ndarray, mover_quats_d: np.ndarray | None = None) -> None:
@@ -1065,7 +1094,7 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
                 additional_mass=additional_mass,
             )
         # control MagBot
-        self._control_magbot()
+        self._control_magbot(mover_setposes=mover_setposes)
 
     def step(
         self,

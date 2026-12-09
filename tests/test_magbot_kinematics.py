@@ -133,51 +133,41 @@ def _sample_platform_poses(magbots: SixDPlatformMagBotsAPM4330, z_m: float, rng:
     return poses
 
 
-@pytest.mark.parametrize('use_euler', [True, False])
-def test_platform_roundtrip_ik_fk(platform_magbots, use_euler):
+def test_platform_roundtrip_ik_fk(platform_magbots):
     """Verify that platform pose -> mover poses (IK) -> platform pose (FK) returns the original platform pose."""
     rng = np.random.default_rng(2)
     z_m = 0.001
     platform_poses_d = _sample_platform_poses(platform_magbots, z_m, rng)
 
     # copy, since platformSetPose2MoverSetPose modifies its input
-    mover_poses = platform_magbots.platformSetPose2MoverSetPose(platform_poses_d.copy(), mover_z_d=z_m, use_euler=use_euler)
-    platform_poses = platform_magbots.moverSetPose2PlatformSetPose(mover_poses, use_euler=use_euler)
+    mover_poses = platform_magbots.platformSetPose2MoverSetPose(platform_poses_d.copy(), mover_z_d=z_m)
+    platform_poses = platform_magbots.moverSetPose2PlatformSetPose(mover_poses)
 
-    assert mover_poses.shape == (NUM_SAMPLES, 2, 6 if use_euler else 7)
+    assert mover_poses.shape == (NUM_SAMPLES, 2, 6)
     assert platform_poses.shape == (NUM_SAMPLES, 6)
     assert np.allclose(platform_poses, platform_poses_d, atol=1e-9)
 
 
-@pytest.mark.parametrize('use_euler', [True, False])
-def test_platform_roundtrip_fk_ik(platform_magbots, use_euler):
+def test_platform_roundtrip_fk_ik(platform_magbots):
     """Verify that mover poses -> platform pose (FK) -> mover poses (IK) returns the original mover poses."""
     rng = np.random.default_rng(3)
     z_m = 0.002
     platform_poses_d = _sample_platform_poses(platform_magbots, z_m, rng)
-    mover_poses_d = platform_magbots.platformSetPose2MoverSetPose(platform_poses_d.copy(), mover_z_d=z_m, use_euler=use_euler)
+    mover_poses_d = platform_magbots.platformSetPose2MoverSetPose(platform_poses_d.copy(), mover_z_d=z_m)
 
-    platform_poses = platform_magbots.moverSetPose2PlatformSetPose(mover_poses_d, use_euler=use_euler)
-    mover_poses = platform_magbots.platformSetPose2MoverSetPose(platform_poses, mover_z_d=z_m, use_euler=use_euler)
+    platform_poses = platform_magbots.moverSetPose2PlatformSetPose(mover_poses_d)
+    mover_poses = platform_magbots.platformSetPose2MoverSetPose(platform_poses, mover_z_d=z_m)
 
-    if use_euler:
-        assert np.allclose(mover_poses, mover_poses_d, atol=1e-9)
-    else:
-        assert np.allclose(mover_poses[:, :, :3], mover_poses_d[:, :, :3], atol=1e-9)
-        # q and -q represent the same rotation
-        quat_dot = np.abs(np.sum(mover_poses[:, :, 3:] * mover_poses_d[:, :, 3:], axis=2))
-        assert np.allclose(quat_dot, 1.0, atol=1e-9)
+    assert np.allclose(mover_poses, mover_poses_d, atol=1e-9)
 
 
 def test_platform_fk_clips_ab_rotation(platform_magbots):
     """Verify that the FK clips the platform's a- and b-rotations to the maximum platform rotation."""
-    mover_poses = platform_magbots.platformSetPose2MoverSetPose(
-        np.array([[0.5, 0.5, 0.25, 0.0, 0.0, 0.0]]), mover_z_d=0.001, use_euler=True
-    )
+    mover_poses = platform_magbots.platformSetPose2MoverSetPose(np.array([[0.5, 0.5, 0.25, 0.0, 0.0, 0.0]]), mover_z_d=0.001)
     mover_poses[:, 0, 5] = -2.5  # exceeds the maximum a-rotation
     mover_poses[:, 1, 5] = 2.5  # exceeds the maximum b-rotation
 
-    platform_pose = platform_magbots.moverSetPose2PlatformSetPose(mover_poses, use_euler=True)
+    platform_pose = platform_magbots.moverSetPose2PlatformSetPose(mover_poses)
 
     assert np.isclose(platform_pose[0, 3], platform_magbots.max_platform_rot_ab)
     assert np.isclose(platform_pose[0, 4], -platform_magbots.max_platform_rot_ab)

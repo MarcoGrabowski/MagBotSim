@@ -41,10 +41,10 @@ class ReconfigurationEnv(BasicMagBotEnv):
     beta-rotation (mover b) and connection 1 (rail mount 1) to the mover that controls the alpha-rotation (mover a), see
     ``SixDPlatformMagBotsAPM4330``.
 
-    The movers are controlled by impedance controllers. The c-rotation of a mover attached to a connection of the Gripper MagBot is
-    controlled by the MagBot (coupling of the mover rotations with the gripper rotations and the finger, see
-    ``GripperMagBotsAPM4330.control_gripper()``), the c-rotations of all other movers by the impedance controllers. The rotation control
-    is switched when a mover is attached or detached.
+    The movers are controlled by impedance controllers. The c-rotation of a mover attached to a connection of the MagBot is controlled by
+    the MagBot (coupling of the mover rotations with the gripper rotations and the finger, see ``GripperMagBotsAPM4330.control_gripper()``,
+    or with the platform rotations, see ``SixDPlatformMagBotsAPM4330.control_platform()``), the c-rotations of all other movers by the
+    impedance controllers. The rotation control is switched when a mover is attached or detached.
 
     The scene can be reset (and randomized) without reloading the model using ``reset_scene()``, e.g. from the reset callback of the RL
     variant of this environment (``ReconfigurationRLEnv``), which inherits from this class.
@@ -54,12 +54,12 @@ class ReconfigurationEnv(BasicMagBotEnv):
     environment instance with the same MagBot type (incl. the RL variants of this environment).
 
     The rotation limits of the MagLev system are checked in every cycle (see ``check_rotation_violation()``): a full rotation of a mover
-    around the z-axis is only possible within ``rotation_tol`` of one of the default rotation points (``get_tile_rotation_points()``, i.e.
-    the centers, corners and edge midpoints of the tiles that are surrounded by tiles). At all other positions, the yaw of a mover may
-    deviate at most ``max_yaw_deviation`` from the nearest multiple of 90 deg. Thus, movers have to rotate at rotation points, e.g. to the
-    docking yaws before they enter a station. Changing the orientation of a carried MagBot (gripper or platform rotations) or the finger
-    distance of the Gripper MagBot rotates the attached movers as well, i.e. it is only possible within these limits or if the movers
-    are located at rotation points. A rotation violation is treated like a collision.
+    around the z-axis is only possible within ``rotation_tol`` of one of the default rotation points
+    (``get_default_tile_rotation_points()``, i.e. the centers, corners and edge midpoints of the tiles that are surrounded by tiles). At all
+    other positions, the yaw of a mover may deviate at most ``max_yaw_deviation`` from the nearest multiple of 90 deg. Thus, movers have to
+    rotate at rotation points, e.g. to the docking yaws before they enter a station. Changing the orientation of a carried MagBot (gripper
+    or platform rotations) or the finger distance of the Gripper MagBot rotates the attached movers as well, i.e. it is only possible within
+    these limits or if the movers are located at rotation points. A rotation violation is treated like a collision.
 
     ``step()`` returns an info dictionary that contains the collision types (all bool), analogous to the RL environments:
 
@@ -119,9 +119,9 @@ class ReconfigurationEnv(BasicMagBotEnv):
         '\t<option timestep="0.001" cone="elliptic" jacobian="dense" gravity="0 0 -9.81" '
         'integrator="implicitfast"><flag diagexact="enable"/></option>'
     )
-    # joint masks of the impedance controllers: all DoFs, or all DoFs except the c-rotation (mover attached to a Gripper MagBot)
+    # joint masks of the impedance controllers: all DoFs, or all DoFs except the c-rotation (mover attached to a MagBot)
     JOINT_MASK_FREE = np.array([1, 1, 1, 1, 1, 1])
-    JOINT_MASK_GRIPPER_ATTACHED = np.array([1, 1, 1, 1, 1, 0])
+    JOINT_MASK_ATTACHED = np.array([1, 1, 1, 1, 1, 0])
 
     def __init__(
         self,
@@ -192,7 +192,10 @@ class ReconfigurationEnv(BasicMagBotEnv):
             )
         else:
             self.magbots = SixDPlatformMagBotsAPM4330(
-                num_magbots=self.num_magbots, num_movers=mover_count, station_proxies=self.station_proxies
+                num_magbots=self.num_magbots,
+                num_movers=mover_count,
+                cycle_time=0.001,  # timestep of the MuJoCo model (see OPTION_XML_STR)
+                station_proxies=self.station_proxies,
             )
 
         # initial mover positions (movers free on the table); None: sampled in reset_scene()
@@ -240,8 +243,8 @@ class ReconfigurationEnv(BasicMagBotEnv):
         # impedance controllers (all DoFs, i.e. actuators for all DoFs are generated)
         # the rotational damping is computed from the rotational inertia of the movers, which keeps the controller stable regardless of
         # whether a mover carries the MagBot or not, i.e. the same rotational stiffness can be used in both cases. The c-rotations of the
-        # movers attached to a Gripper MagBot are controlled by the MagBot, i.e. the c-rotation is removed from the joint mask while a
-        # mover is attached (see _set_mover_rotation_control()).
+        # movers attached to the MagBot are controlled by the MagBot, i.e. the c-rotation is removed from the joint mask while a mover is
+        # attached (see _set_mover_rotation_control()).
         self.impedance_controllers = [
             MoverImpedanceController(
                 model=self.model,
@@ -293,14 +296,13 @@ class ReconfigurationEnv(BasicMagBotEnv):
         return np.array([NO_INDEX if attachment is None else attachment[1] for attachment in self.magbots.get_mover_attachments()])
 
     def _set_mover_rotation_control(self, idx_mover: int, attached: bool) -> None:
-        """Switch the control of the c-rotation of a mover: the c-rotation of a mover attached to a Gripper MagBot is controlled by the
-        MagBot, the c-rotations of all other movers by the impedance controllers.
+        """Switch the control of the c-rotation of a mover: the c-rotation of a mover attached to the MagBot is controlled by the MagBot,
+        the c-rotations of all other movers by the impedance controllers.
 
         :param idx_mover: the index of the mover
         :param attached: whether the mover is attached to a connection
         """
-        gripper_attached = attached and isinstance(self.magbots, GripperMagBotsAPM4330)
-        joint_mask = self.JOINT_MASK_GRIPPER_ATTACHED if gripper_attached else self.JOINT_MASK_FREE
+        joint_mask = self.JOINT_MASK_ATTACHED if attached else self.JOINT_MASK_FREE
         self.impedance_controllers[idx_mover].set_joint_mask(joint_mask.copy(), data=self.data)
 
     def _attach_mover(self, idx_mover: int, idx_magbot: int, idx_c: int) -> None:
@@ -393,12 +395,8 @@ class ReconfigurationEnv(BasicMagBotEnv):
             actuator_lines = ['\n\n\t<actuator>']
             for idx_mover in range(0, self.num_movers):
                 actuator_lines.append(self.impedance_controllers[idx_mover].generate_actuator_xml_string(idx_mover=idx_mover))
-            if isinstance(self.magbots, GripperMagBotsAPM4330):
-                # MagBot gripper and mover c actuators
-                actuator_lines.append(self.magbots.generate_actuator_xml_strings())
-            else:
-                # MagBot platform a,b rot actuators
-                actuator_lines.append(self.magbots.generate_platform_abRot_actuator_xml_strings())
+            # MagBot actuators (gripper a,b-rot and finger, or platform a,b-rot) and mover c actuators
+            actuator_lines.append(self.magbots.generate_actuator_xml_strings())
             # join
             actuator_lines.append('\n\t</actuator>')
             # station welds of the rail mounts (inactive at the beginning, switched by _update_equality_constraints())
@@ -714,7 +712,7 @@ class ReconfigurationEnv(BasicMagBotEnv):
     def check_rotation_violation(self, add_qpos_noise: bool = True) -> bool:
         """Check whether any mover violates the rotation limits of the MagLev system (see ``BasicMagBotEnv.check_mover_rotation()``):
         a full rotation around the z-axis is only possible within ``rotation_tol`` of one of the default rotation points
-        (``rotation_points``, see ``get_tile_rotation_points()``). At all other positions, the yaw of a mover may deviate at most
+        (``rotation_points``, see ``get_default_tile_rotation_points()``). At all other positions, the yaw of a mover may deviate at most
         ``max_yaw_deviation`` from the nearest multiple of 90 deg.
 
         :param add_qpos_noise: whether to add Gaussian noise to the qpos of the movers, defaults to True, since it would also occur in a
@@ -927,7 +925,7 @@ class ReconfigurationEnv(BasicMagBotEnv):
         else:
             # [a, b] -> connection order [b, a] (the platform set poses are copied, since they are clipped in-place)
             mover_poses = self.magbots.platformSetPose2MoverSetPose(
-                platform_pose_d=magbot_setposes.copy(), mover_z_d=float(self.initial_mover_zpos), use_euler=True
+                platform_pose_d=magbot_setposes.copy(), mover_z_d=float(self.initial_mover_zpos)
             )[:, ::-1].copy()
         mover_poses[:, :, 5] += self.magbots.MOVER_YAW_OFFSETS[np.newaxis, :]
         return mover_poses.reshape((-1, 6))
@@ -946,33 +944,27 @@ class ReconfigurationEnv(BasicMagBotEnv):
         if isinstance(self.magbots, GripperMagBotsAPM4330):
             return self.magbots.moverSetPose2GripperSetPose(mover_poses=mover_poses)
         # connection order [b, a] -> [a, b]
-        return self.magbots.moverSetPose2PlatformSetPose(mover_poses=mover_poses[:, ::-1], use_euler=True)
+        return self.magbots.moverSetPose2PlatformSetPose(mover_poses=mover_poses[:, ::-1])
 
     def _control_magbot(self, mover_setposes: np.ndarray) -> None:
         """Couple the MagBot mechanics with the attached movers (gripper rotations and fingers, or platform a,b-rotations).
 
         :param mover_setposes: the desired mover poses (numpy array of shape (num_movers, 6) using Euler angles (xyz) in rad)
         """
-        if isinstance(self.magbots, GripperMagBotsAPM4330):
-            current_mover_qpos = self.get_mover_qpos(mover_names=self.mover_names, add_noise=False)
-            current_mover_qvels = self.get_mover_qvel(mover_names=self.mover_names, add_noise=False)
-            self.magbots.control_gripper(
-                model=self.model,
-                data=self.data,
-                mover_poses_d=mover_setposes,
-                current_mover_qpos=current_mover_qpos,
-                current_mover_qvels=current_mover_qvels,
-            )
-        else:
-            # the platform a,b-rotations result from the rail mount rotations, which are held by the movers or by the station
-            mover_quats = self.magbots.get_mover_quats_from_rail_mounts(data=self.data)
-            self.magbots.control_platform_ab_rot(
-                model=self.model, data=self.data, mover_a_quats=mover_quats[:, 0], mover_b_quats=mover_quats[:, 1]
-            )
+        current_mover_qpos = self.get_mover_qpos(mover_names=self.mover_names, add_noise=False)
+        current_mover_qvels = self.get_mover_qvel(mover_names=self.mover_names, add_noise=False)
+        control = self.magbots.control_gripper if isinstance(self.magbots, GripperMagBotsAPM4330) else self.magbots.control_platform
+        control(
+            model=self.model,
+            data=self.data,
+            mover_poses_d=mover_setposes,
+            current_mover_qpos=current_mover_qpos,
+            current_mover_qvels=current_mover_qvels,
+        )
 
     def _get_mover_quats_d(self, mover_setposes: np.ndarray) -> np.ndarray:
-        """Return the desired mover rotations for the impedance controllers. The c-rotations of the movers attached to a Gripper MagBot
-        are controlled by the MagBot, i.e. the impedance controllers ignore the c-rotation of these movers (see
+        """Return the desired mover rotations for the impedance controllers. The c-rotations of the movers attached to the MagBot are
+        controlled by the MagBot, i.e. the impedance controllers ignore the c-rotation of these movers (see
         ``_set_mover_rotation_control()``).
 
         :param mover_setposes: the desired mover poses (numpy array of shape (num_movers, 6) using Euler angles (xyz) in rad)

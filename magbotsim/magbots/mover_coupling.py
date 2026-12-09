@@ -1,6 +1,8 @@
 import numpy as np
 from mujoco import MjData, MjModel
 
+from magbotsim.utils.rotations_utils import ContinuousYawExtractor
+
 # entry of an index array that does not refer to any object, e.g. a connection without a mover in ``connection_mover_indices`` or a
 # rail mount carried by a mover in ``ReconfigurationEnv.connection_station_indices``. Use the boolean masks (``connections_carried``,
 # ``ReconfigurationEnv.connections_parked``) or ``get_mover_attachments()`` instead of comparing with this value.
@@ -53,9 +55,20 @@ class MagBotMoverCoupling:
       ``RAIL_MOUNT_YAW_OFFSETS[k]`` (see ``get_mover_yaw_offset()``).
     - ``MOVER_YAW_OFFSETS``: the yaw offsets of movers with the standard adapter, which are used in dynamic mode
 
+    Coupling of the mover rotations: the MagBot mechanics are driven by the continuous kinematic connection yaws, i.e. the continuous yaws
+    of the attached movers (minus the yaw offset of the mover). The kinematic yaw of a connection without a mover (e.g. a rail mount parked
+    in a station) is held. The c-rotations of the attached movers are controlled by a PID controller (``Kp``, ``Ki``, ``Kd``, the stored
+    integral term is bounded to prevent windup), whereas the c-rotation actuators of all other movers are set to zero (see
+    ``_update_connection_yaws()`` and ``_control_attached_mover_yaws()``). If a mover is attached at runtime (``attach_mover()``), its
+    continuous yaw and its set yaw are aligned with the kinematic connection yaw by multiples of 2*pi, i.e. the mover set yaw can be
+    specified as wrapped angle until the mover is attached, but must be continuous afterwards. The continuous yaws of the movers attached at
+    initialization (static mode) are aligned with the rail mount yaws in the first control cycle, whereas their set yaws are used as
+    specified (e.g. several turns of the finger connection of the Gripper MagBot).
+
     Subclasses define ``NUM_CONNECTIONS``, ``RAIL_MOUNT_YAW_OFFSETS``, ``RAIL_MOUNT_SITE_YAWS``, ``FLIPPED_ADAPTER_CONNECTIONS``
-    (whether the connection is entered from the side of the flipped adapter), ``MOVER_WELD_ATTRS``, ``MOVER_EXCLUDE_BODIES`` and the XML
-    of the mover adapter (``_mover_adapter_xml_str()``).
+    (whether the connection is entered from the side of the flipped adapter), ``MOVER_WELD_ATTRS``, ``MOVER_EXCLUDE_BODIES``, the XML
+    of the mover adapter (``_mover_adapter_xml_str()``), the c-rotation of the MagBot (``_get_magbot_c_rotations()``), the controller
+    gains and ``cycle_time``.
     """
 
     NUM_CONNECTIONS: int = 0
@@ -66,6 +79,8 @@ class MagBotMoverCoupling:
     MOVER_WELD_ATTRS: str = ''
     # bodies of a mover that do not collide with the rail mounts ('{idx_mover}' is replaced by the index of the mover)
     MOVER_EXCLUDE_BODIES: tuple[str, ...] = ('m_{idx_mover}_rail',)
+    # additional attributes of the mover c-rotation actuators (e.g. refsite)
+    MOVER_ACTUATOR_ATTRS: str = ''
 
     STANDARD_ADAPTER_YAW = np.pi / 2  # [rad] yaw of the standard mover adapter in the mover frame
     FLIPPED_ADAPTER_YAW = -np.pi / 2  # [rad] yaw of the flipped mover adapter in the mover frame
@@ -216,11 +231,14 @@ class MagBotMoverCoupling:
         self._on_mover_coupling_reset()
 
     def _on_mover_attached(self, idx_magbot: int, idx_c: int) -> None:
-        """Hook that is called after a mover is attached to a connection (e.g. to reset controller states).
+        """Hook that is called after a mover is attached to a connection: the continuous yaws of the connection are aligned in the next
+        control cycle and the integral term of the mover is reset.
 
         :param idx_magbot: the index of the MagBot
         :param idx_c: the index of the connection
         """
+        self._connection_newly_attached[idx_magbot, idx_c] = True
+        self.integral_term[self.connection_mover_indices[idx_magbot, idx_c]] = 0.0
 
     def _on_mover_detached(self, idx_magbot: int, idx_c: int) -> None:
         """Hook that is called after a mover is detached from a connection.
@@ -230,7 +248,133 @@ class MagBotMoverCoupling:
         """
 
     def _on_mover_coupling_reset(self) -> None:
-        """Hook that is called after the attachments are reset (e.g. to reset controller states)."""
+        """Hook that is called after the attachments are reset: resets the state of the coupling between the mover rotations and the
+        MagBot.
+        """
+        self.reset_yaw_extractor()
+
+    ###################################################
+    # Coupling of the mover rotations                 #
+    ###################################################
+
+    def reset_yaw_extractor(self) -> None:
+        """Reset the state of the coupling between the mover rotations and the MagBot (continuous mover yaws, kinematic connection
+        yaws, integral terms). The state is initialized again in the next control cycle. Subclasses reset their own state in addition.
+        """
+        self.mover_yaw_extractor = ContinuousYawExtractor(num_samples=self.num_movers)
+        # continuous kinematic connection yaws (initialized in the first control cycle), [idx_magbot, idx_c]
+        self.connection_yaws: np.ndarray | None = None
+        # multiples of 2*pi that align the continuous mover yaw (measured) and the mover set yaw (desired) of an attached mover with the
+        # kinematic connection yaw (determined when a mover is attached)
+        self.connection_yaw_branches_measured = np.zeros((self.num_magbots, self.NUM_CONNECTIONS))
+        self.connection_yaw_branches_desired = np.zeros((self.num_magbots, self.NUM_CONNECTIONS))
+        self._connection_newly_attached = np.zeros((self.num_magbots, self.NUM_CONNECTIONS), dtype=bool)
+        # stored (bounded) integral terms of the PID controllers of the mover c-rotations, [idx_mover]
+        self.integral_term = np.zeros((self.num_movers,))
+
+    def _get_magbot_c_rotations(self, xy_connections: np.ndarray) -> np.ndarray:
+        """Return the c-rotations of the MagBots resulting from the positions of the connections.
+
+        :param xy_connections: the (x,y) positions of the connections. Shape: (num_magbots,NUM_CONNECTIONS,2)
+        :return: the c-rotations of the MagBots in (-pi, pi] [rad]. Shape: (num_magbots,)
+        """
+        raise NotImplementedError
+
+    def _init_connection_yaws(self, data: MjData, mover_yaws: np.ndarray, xy_connections: np.ndarray) -> None:
+        """Initialize the continuous kinematic connection yaws with the rail mount yaws, chosen within +/-pi of the c-rotation of the
+        MagBot, i.e. a MagBot in its default configuration has the kinematic connection yaws of its c-rotation. The continuous yaws of
+        the movers attached at this time are aligned with these yaws by multiples of 2*pi, whereas their set yaws are used as specified.
+
+        :param data: mjData of the MuJoCo environment
+        :param mover_yaws: the continuous mover yaws. Shape: (num_movers,)
+        :param xy_connections: the (x,y) positions of the connections. Shape: (num_magbots,NUM_CONNECTIONS,2)
+        """
+        c = self._get_magbot_c_rotations(xy_connections)
+        rail_mount_yaws = self.get_rail_mount_yaws(data) + self.RAIL_MOUNT_YAW_OFFSETS[np.newaxis, :]
+        self.connection_yaws = c[:, np.newaxis] + wrap_angle(rail_mount_yaws - c[:, np.newaxis])
+        self.connection_yaw_branches_measured[:] = 0.0
+        self.connection_yaw_branches_desired[:] = 0.0
+        indices_magbot, indices_c, indices_mover = self.get_carried_connections()
+        measured = mover_yaws[indices_mover] - self.pair_yaw_offsets[indices_mover, indices_c]
+        held_yaws = self.connection_yaws[indices_magbot, indices_c]
+        self.connection_yaw_branches_measured[indices_magbot, indices_c] = 2 * np.pi * np.round((held_yaws - measured) / (2 * np.pi))
+        self._connection_newly_attached[:] = False
+
+    def _update_connection_yaws(
+        self, data: MjData, mover_poses_d: np.ndarray, current_mover_qpos: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Update the continuous mover yaws and the continuous kinematic connection yaws (``connection_yaws``) of the connections to
+        which a mover is attached. The kinematic yaws of all other connections are held.
+
+        :param data: mjData of the MuJoCo environment
+        :param mover_poses_d: the desired mover poses (rotation specified as Euler angles (xyz) in rad). Shape: (num_movers,6)
+        :param current_mover_qpos: the current qpos of all movers (rotation specified as quaternion [w,x,y,z]). Shape: (num_movers,7)
+        :return: the continuous mover yaws (numpy array of shape (num_movers,)) and the (x,y) positions of the connections, i.e. of the
+            attached movers or of the rail mounts (e.g. parked in a station) (numpy array of shape (num_magbots,NUM_CONNECTIONS,2))
+        """
+        mover_yaws = self.mover_yaw_extractor.update(current_mover_qpos[:, 3:7])
+
+        # connections carried by movers and the attached movers
+        indices_magbot, indices_c, indices_mover = self.get_carried_connections()
+
+        # positions of the connections: attached movers or rail mounts (e.g. parked in a station)
+        xy_connections = data.xpos[self.rail_mount_body_ids, :2].copy()
+        xy_connections[indices_magbot, indices_c] = current_mover_qpos[indices_mover, :2]
+
+        if self.connection_yaws is None:
+            self._init_connection_yaws(data=data, mover_yaws=mover_yaws, xy_connections=xy_connections)
+        assert self.connection_yaws is not None
+        if self._connection_newly_attached.any():
+            for idx_magbot, idx_c in zip(*np.nonzero(self._connection_newly_attached), strict=True):
+                if not self.connections_carried[idx_magbot, idx_c]:  # detached again before this control cycle
+                    continue
+                idx_mover = self.connection_mover_indices[idx_magbot, idx_c]
+                yaw_offset = self.pair_yaw_offsets[idx_mover, idx_c]
+                held_yaw = self.connection_yaws[idx_magbot, idx_c]
+                measured = mover_yaws[idx_mover] - yaw_offset
+                desired = mover_poses_d[idx_mover, 5] - yaw_offset
+                self.connection_yaw_branches_measured[idx_magbot, idx_c] = 2 * np.pi * np.round((held_yaw - measured) / (2 * np.pi))
+                self.connection_yaw_branches_desired[idx_magbot, idx_c] = 2 * np.pi * np.round((held_yaw - desired) / (2 * np.pi))
+            self._connection_newly_attached[:] = False
+        self.connection_yaws[indices_magbot, indices_c] = (
+            mover_yaws[indices_mover]
+            - self.pair_yaw_offsets[indices_mover, indices_c]
+            + self.connection_yaw_branches_measured[indices_magbot, indices_c]
+        )
+        return mover_yaws, xy_connections
+
+    def _control_attached_mover_yaws(self, data: MjData, mover_poses_d: np.ndarray, current_mover_qvels: np.ndarray) -> None:
+        """Control the c-rotations of the attached movers (PID controller, the stored integral term is bounded to prevent windup) and set
+        the c-rotation actuators of all other movers with an adapter to zero. Requires ``_update_connection_yaws()`` in the same control
+        cycle.
+
+        :param data: mjData of the MuJoCo environment
+        :param mover_poses_d: the desired mover poses (rotation specified as Euler angles (xyz) in rad). Shape: (num_movers,6)
+        :param current_mover_qvels: the current qvel of all movers. Shape: (num_movers,6)
+        """
+        assert self.connection_yaws is not None
+        indices_magbot, indices_c, indices_mover = self.get_carried_connections()
+        connection_yaws_d = (
+            mover_poses_d[indices_mover, 5]
+            - self.pair_yaw_offsets[indices_mover, indices_c]
+            + self.connection_yaw_branches_desired[indices_magbot, indices_c]
+        )
+        yaw_error = connection_yaws_d - self.connection_yaws[indices_magbot, indices_c]
+        self.integral_term[indices_mover] = np.clip(self.integral_term[indices_mover] + self.Ki * yaw_error * self.cycle_time, -1.0, 1.0)
+        data.ctrl[self.mover_actuator_ids[self.adapter_mover_indices]] = 0.0
+        data.ctrl[self.mover_actuator_ids[indices_mover]] = (
+            self.Kp * yaw_error + self.integral_term[indices_mover] - self.Kd * current_mover_qvels[indices_mover, 5]
+        )
+
+    def _update_cached_mover_actuator_ids(self, model: MjModel) -> None:
+        """Update the cached IDs of the mover c-rotation actuators (``mover_actuator_names``, see ``_mover_actuator_xml_lines()``).
+
+        :param model: mjModel of the MuJoCo environment
+        """
+        # [idx_mover]: actuator of mover idx_mover (NO_INDEX: mover without adapter, see adapter_mover_indices)
+        self.mover_actuator_ids = np.full((self.num_movers,), NO_INDEX, dtype=np.int32)
+        for idx_mover, actuator_name in zip(self.adapter_mover_indices, self.mover_actuator_names, strict=True):
+            self.mover_actuator_ids[idx_mover] = model.actuator(actuator_name).id
 
     ###################################################
     # MuJoCo data                                     #
@@ -347,6 +491,27 @@ class MagBotMoverCoupling:
                     f'site1="m_{idx_mover}_rail_site" site2="rail_mount_{idx_c}_site_{idx_magbot}"{self.MOVER_WELD_ATTRS} '
                     f'active="{active}"/>'
                 )
+        return lines
+
+    def _mover_actuator_xml_lines(self) -> list[str]:
+        """Generate the XML strings of the c-rotation actuators of all movers with an adapter (site ``site_m_{idx_mover}``, which must be
+        part of the mover adapter XML) and store their names in ``mover_actuator_names``. The actuators are named
+        ``magbot_mover_actuator_c_{idx_mover}``, i.e. differently from the c-rotation actuators of the ``MoverImpedanceController``, which
+        can control the c-rotations of the movers that are not attached.
+
+        :return: a list of XML strings
+        """
+        self.mover_actuator_names = []
+        lines = []
+        for idx_mover in self.adapter_mover_indices:
+            actuator_name = f'magbot_mover_actuator_c_{idx_mover}'
+            self.mover_actuator_names.append(actuator_name)
+            lines.append(f'\n\t\t<!-- actuators mover {idx_mover} -->')
+            lines.append(
+                f'\t\t<general name="{actuator_name}" site="site_m_{idx_mover}" gear="0 0 0 0 0 1" ctrlrange="-100 100"'
+                f'{self.MOVER_ACTUATOR_ATTRS}/>'
+            )
+            lines.append('\n')
         return lines
 
     def _mover_exclude_xml_lines(self, idx_magbot: int) -> list[str]:

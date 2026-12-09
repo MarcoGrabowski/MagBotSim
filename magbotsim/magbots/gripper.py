@@ -6,7 +6,7 @@ from scipy.interpolate import CubicSpline
 from magbotsim.utils import rotations_utils, mujoco_utils
 from magbotsim.utils.rotations_utils import ContinuousYawExtractor
 from magbotsim.stations.station_collision_proxies import StationCollisionProxies
-from magbotsim.magbots.mover_coupling import NO_INDEX, MagBotMoverCoupling, wrap_angle
+from magbotsim.magbots.mover_coupling import MagBotMoverCoupling
 
 
 @dataclass(frozen=True)
@@ -69,6 +69,7 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
     # connection 0 is rotated by pi
     MOVER_YAW_OFFSETS = np.array([np.pi, 0.0, 0.0])
     MOVER_EXCLUDE_BODIES = ('mover_{idx_mover}', 'm_{idx_mover}_rail')
+    MOVER_ACTUATOR_ATTRS = ' refsite="world_ref"'
 
     def __init__(
         self,
@@ -85,6 +86,8 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
         self.station_proxies = station_proxies
         self.magbots = []
         self.magbot_params = GripperMagBotsAPM4330Params() if magbot_params is None else magbot_params
+        if self.magbot_params.s_m0 != self.magbot_params.s_m1:
+            raise ValueError('GripperMagBotsAPM4330 requires equal s_m0 and s_m1.')
 
         # mover coupling (static or dynamic mode)
         indices_mover = [indices_mover_c0, indices_mover_c1, indices_mover_c2]
@@ -271,10 +274,8 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
 
         :param model: mjModel of the MuJoCo environment
         """
-        # mover c-rotation actuators, [idx_mover]: actuator of mover idx_mover (NO_INDEX: mover without adapter, see adapter_mover_indices)
-        self.mover_actuator_ids = np.full((self.num_movers,), NO_INDEX, dtype=np.int32)
-        for idx_mover, actuator_name in zip(self.adapter_mover_indices, self.mover_actuator_names, strict=True):
-            self.mover_actuator_ids[idx_mover] = model.actuator(actuator_name).id
+        # mover c-rotation actuators
+        self._update_cached_mover_actuator_ids(model)
 
         # gripper actuators
         self.gripper_abf_actuator_ids = np.zeros((self.num_magbots, 3), dtype=np.int32)
@@ -283,34 +284,13 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
                 self.gripper_abf_actuator_ids[idx_magbot, idx_a] = model.actuator(actuator_name).id
 
     def reset_yaw_extractor(self) -> None:
-        """Reset the state of the coupling between the mover rotations and the gripper (continuous mover yaws, kinematic connection
-        yaws, integrated errors). The state is initialized again in the next call of ``control_gripper()``.
+        """Reset the state of the coupling between the mover rotations and the gripper (continuous mover yaws and gripper c-rotation,
+        kinematic connection yaws, integral terms). The state is initialized again in the next call of ``control_gripper()``.
         """
-        self.mover_yaw_extractor = ContinuousYawExtractor(num_samples=self.num_movers)
+        super().reset_yaw_extractor()
         # the gripper c-rotation is derived from an arctan2 and therefore has to be unwrapped, otherwise the gripper
         # b-rotation and finger angle, which are both derived from c, jump by 2*pi whenever c crosses +/-pi
         self.gripper_c_unwrapper = ContinuousYawExtractor(num_samples=self.num_magbots)
-        # continuous kinematic connection yaws (initialized in control_gripper()), [idx_magbot, idx_c]
-        self.connection_yaws: np.ndarray | None = None
-        # multiples of 2*pi that align the continuous mover yaw (measured) and the mover set yaw (desired) of an attached mover with the
-        # kinematic connection yaw (determined when a mover is attached at runtime)
-        self.connection_yaw_branches_measured = np.zeros((self.num_magbots, self.NUM_CONNECTIONS))
-        self.connection_yaw_branches_desired = np.zeros((self.num_magbots, self.NUM_CONNECTIONS))
-        self._connection_newly_attached = np.zeros((self.num_magbots, self.NUM_CONNECTIONS), dtype=bool)
-        self.error_integrated = np.zeros((self.num_magbots, self.NUM_CONNECTIONS))
-
-    def _on_mover_attached(self, idx_magbot: int, idx_c: int) -> None:
-        """Reset the controller state of a connection to which a mover was attached at runtime (see ``control_gripper()``).
-
-        :param idx_magbot: the index of the MagBot
-        :param idx_c: the index of the connection
-        """
-        self._connection_newly_attached[idx_magbot, idx_c] = True
-        self.error_integrated[idx_magbot, idx_c] = 0.0
-
-    def _on_mover_coupling_reset(self) -> None:
-        """Reset the state of the coupling between the mover rotations and the gripper after the attachments are reset."""
-        self.reset_yaw_extractor()
 
     def update_cached_mujoco_data(self, model: MjModel) -> None:
         """Update all cached information about MuJoCo objects, such as names and IDs.
@@ -359,25 +339,16 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
         f = np.divide(connection_yaws[:, 2] - a - c, p.s_m2)
         return a, b, c, f
 
-    def _init_connection_yaws(self, data: MjData, mover_yaws: np.ndarray, xy_connections: np.ndarray) -> None:
-        """Initialize the continuous kinematic connection yaws. The yaws of attached connections are given by the continuous yaws of the
-        attached movers. The yaws of connections without a mover are given by the rail mount yaws and are chosen within +/-pi of the
-        gripper c-rotation, i.e. a MagBot in its default configuration has the gripper rotations a=b=0 and the finger angle 0.
+    def _get_magbot_c_rotations(self, xy_connections: np.ndarray) -> np.ndarray:
+        """Return the gripper c-rotations resulting from the positions of the connections, i.e. the direction from the center between
+        connections 0 and 1 to connection 1.
 
-        :param data: mjData of the MuJoCo environment
-        :param mover_yaws: the continuous mover yaws. Shape: (num_movers,)
         :param xy_connections: the (x,y) positions of the connections. Shape: (num_magbots,3,2)
+        :return: the gripper c-rotations in (-pi, pi] [rad]. Shape: (num_magbots,)
         """
-        xy_c0, xy_c1 = xy_connections[:, 0], xy_connections[:, 1]
-        xy_p = 0.5 * (xy_c0 + xy_c1)
-        c = np.arctan2(xy_c1[:, 1] - xy_p[:, 1], xy_c1[:, 0] - xy_p[:, 0])
-        rail_mount_yaws = self.get_rail_mount_yaws(data) + self.RAIL_MOUNT_YAW_OFFSETS[np.newaxis, :]
-        self.connection_yaws = c[:, np.newaxis] + wrap_angle(rail_mount_yaws - c[:, np.newaxis])
-        indices_magbot, indices_c, indices_mover = self.get_carried_connections()
-        self.connection_yaws[indices_magbot, indices_c] = mover_yaws[indices_mover] - self.pair_yaw_offsets[indices_mover, indices_c]
-        self.connection_yaw_branches_measured[:] = 0.0
-        self.connection_yaw_branches_desired[:] = 0.0
-        self._connection_newly_attached[:] = False
+        xy_c1 = xy_connections[:, 1]
+        xy_p = 0.5 * (xy_connections[:, 0] + xy_c1)
+        return np.arctan2(xy_c1[:, 1] - xy_p[:, 1], xy_c1[:, 0] - xy_p[:, 0])
 
     def control_gripper(
         self, model: MjModel, data: MjData, mover_poses_d: np.ndarray, current_mover_qpos: np.ndarray, current_mover_qvels: np.ndarray
@@ -406,35 +377,9 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
         if len(mover_poses_d.shape) > 2:
             mover_poses_d = mover_poses_d.reshape((-1, 6))
 
-        mover_yaws = self.mover_yaw_extractor.update(current_mover_qpos[:, 3:7])
-
-        # connections carried by movers and the attached movers
-        indices_magbot, indices_c, indices_mover = self.get_carried_connections()
-        yaw_offsets = self.pair_yaw_offsets[indices_mover, indices_c]
-
-        # positions of the connections: attached movers or rail mounts (e.g. parked in a station)
-        xy_connections = data.xpos[self.rail_mount_body_ids, :2].copy()
-        xy_connections[indices_magbot, indices_c] = current_mover_qpos[indices_mover, :2]
-
         # kinematic connection yaws
-        if self.connection_yaws is None:
-            self._init_connection_yaws(data=data, mover_yaws=mover_yaws, xy_connections=xy_connections)
+        _, xy_connections = self._update_connection_yaws(data=data, mover_poses_d=mover_poses_d, current_mover_qpos=current_mover_qpos)
         assert self.connection_yaws is not None
-        if self._connection_newly_attached.any():
-            for idx_magbot, idx_c in zip(*np.nonzero(self._connection_newly_attached), strict=True):
-                if not self.connections_carried[idx_magbot, idx_c]:  # detached again before this control cycle
-                    continue
-                idx_mover = self.connection_mover_indices[idx_magbot, idx_c]
-                yaw_offset = self.pair_yaw_offsets[idx_mover, idx_c]
-                held_yaw = self.connection_yaws[idx_magbot, idx_c]
-                measured = mover_yaws[idx_mover] - yaw_offset
-                desired = mover_poses_d[idx_mover, 5] - yaw_offset
-                self.connection_yaw_branches_measured[idx_magbot, idx_c] = 2 * np.pi * np.round((held_yaw - measured) / (2 * np.pi))
-                self.connection_yaw_branches_desired[idx_magbot, idx_c] = 2 * np.pi * np.round((held_yaw - desired) / (2 * np.pi))
-            self._connection_newly_attached[:] = False
-        self.connection_yaws[indices_magbot, indices_c] = (
-            mover_yaws[indices_mover] - yaw_offsets + self.connection_yaw_branches_measured[indices_magbot, indices_c]
-        )
 
         # gripper rotations and finger
         a, b, _, f = self._compute_gripper_abcf(
@@ -445,14 +390,7 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
         data.ctrl[self.gripper_abf_actuator_ids[:, 2]] = f
 
         # set mover c pose (attached movers), the c-rotations of all other movers are not controlled by the MagBot
-        connection_yaws_d = mover_poses_d[indices_mover, 5] - yaw_offsets + self.connection_yaw_branches_desired[indices_magbot, indices_c]
-        yaw_error = connection_yaws_d - self.connection_yaws[indices_magbot, indices_c]
-        self.error_integrated[indices_magbot, indices_c] += yaw_error * self.cycle_time
-        integral_term = np.clip(self.Ki * self.error_integrated[indices_magbot, indices_c], -1.0, 1.0)
-        data.ctrl[self.mover_actuator_ids[self.adapter_mover_indices]] = 0.0
-        data.ctrl[self.mover_actuator_ids[indices_mover]] = (
-            self.Kp * yaw_error + integral_term - self.Kd * current_mover_qvels[indices_mover, 5]
-        )
+        self._control_attached_mover_yaws(data=data, mover_poses_d=mover_poses_d, current_mover_qvels=current_mover_qvels)
 
     def generate_magbot_xml_strings(
         self, initial_pos_xyz_mover_c0: np.ndarray, custom_model_xml_strings: dict | None, initial_yaw: np.ndarray | None = None
@@ -1128,21 +1066,8 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
         :return: the MuJoCo XML actuator string (start '<actuator>' and end '</actuator>' are not included)
         """
         self.gripper_abf_actuator_names = []
-        self.mover_actuator_names = []
-        actuator_str_list = []
-
-        # mover c-rotation actuators of all movers that can carry a rail mount (named differently from the c-rotation actuators of the
-        # MoverImpedanceController, which can control the c-rotations of the movers that are not attached)
-        for idx_mover in self.adapter_mover_indices:
-            site_name = f'site_m_{idx_mover}'
-            current_actuator_name = f'magbot_mover_actuator_c_{idx_mover}'
-            self.mover_actuator_names.append(current_actuator_name)
-            actuator_str_list.append(f'\n\t\t<!-- actuators mover {idx_mover} -->')
-            actuator_str_list.append(
-                f'\t\t<general name="{current_actuator_name}" site="{site_name}" gear="0 0 0 0 0 1" ctrlrange="-100 100" '
-                'refsite="world_ref"/>'
-            )
-            actuator_str_list.append('\n')
+        # mover c-rotation actuators of all movers that can carry a rail mount
+        actuator_str_list = self._mover_actuator_xml_lines()
 
         # gripper actuators
         for idx_magbot in range(0, self.num_magbots):
@@ -1285,6 +1210,8 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
             z_m = np.array([z_m] * num_samples)
         if isinstance(single_track, bool):
             single_track = np.array([single_track] * num_samples)
+        if not np.all(np.isfinite(gripper_pose_d)) or not np.all(np.isfinite(z_m)):
+            raise ValueError('[Gripper MagBot]: Gripper poses and mover heights must be finite.')
 
         mover_pose_euler_d = np.zeros((num_samples, 3, 6))
         mover_pose_euler_d[:, 0, 2] = z_m

@@ -256,10 +256,13 @@ def test_gripper_rotation_control_switching() -> None:
     assert_carried(scene)
     assert np.array_equal(c_masks(), [True, False, True, False, False])
 
-    # the gripper follows the gripper set pose (rotations and finger)
+    # the gripper follows the gripper set pose (rotations and finger). The finger distance (approx. 6 turns of the finger mover) is chosen
+    # such that the bounded integral term of the mover c-rotation controller does not saturate: after a saturating move and back (e.g.
+    # 0.01 m), the remaining integral term leaves the finger mover a few degrees off its set yaw for tens of seconds (small Ki), which
+    # makes rail mount 2 collide with the station pins during the put-back.
     magbot_pose = scene.poses['magbot_center'].copy()
     magbot_pose[0, 3:6] += np.deg2rad([-10.0, 15.0, 5.0])
-    magbot_pose[0, 6] = 0.01
+    magbot_pose[0, 6] = 0.006
     scene.move(scene.poses['magbot_center'], magbot_pose, magbot=True, hold=1.0)
     a_d, b_d = magbot_pose[0, 3], magbot_pose[0, 4]
     f_d = float(magbots.finger_distance_to_angle(np.array([magbot_pose[0, 6]]))[0])

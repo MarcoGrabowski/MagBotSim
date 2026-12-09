@@ -227,7 +227,7 @@ def step_infos(env: ReconfigurationEnv, start: np.ndarray, end: np.ndarray, dura
 
 
 def test_default_rotation_points(env: ReconfigurationEnv) -> None:
-    assert np.allclose(env.rotation_points, env.get_tile_rotation_points())
+    assert np.allclose(env.rotation_points, env.get_default_tile_rotation_points())
     # the initial mover positions of the tests are rotation points
     assert env.full_rotation_possible(qpos=env.get_mover_qpos(mover_names=env.mover_names)).all()
     assert not env.check_rotation_violation()

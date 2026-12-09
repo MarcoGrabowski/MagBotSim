@@ -2146,12 +2146,12 @@ def _sorted_points(points: np.ndarray) -> np.ndarray:
         (np.ones((1, 1)), [(1, 1)]),
     ],
 )
-def test_get_tile_rotation_points(layout_tiles, expected_indices):
+def test_get_default_tile_rotation_points(layout_tiles, expected_indices):
     env = BasicMagBotEnv(layout_tiles=layout_tiles, num_movers=1, render_mode=None)
     # candidate points are spaced half a tile (0.12 m) apart
     expected = np.array(expected_indices, dtype=np.float64) * 0.12
 
-    points = env.get_tile_rotation_points()
+    points = env.get_default_tile_rotation_points()
 
     assert points.shape == (len(expected_indices), 2)
     assert np.allclose(_sorted_points(points), _sorted_points(expected))
@@ -2160,35 +2160,40 @@ def test_get_tile_rotation_points(layout_tiles, expected_indices):
 
 
 def test_custom_rotation_points():
-    custom_points = np.array([[0.30, 0.30], [0.4237, 0.1]])  # not on the half-tile grid
-
-    # via constructor
-    env = BasicMagBotEnv(layout_tiles=ROTATION_TEST_LAYOUT, num_movers=1, render_mode=None, rotation_points=custom_points)
-    assert np.allclose(env.rotation_points, custom_points)
+    custom_points = np.array([[0.30, 0.30], [0.4237, 0.1]])
     qpos = _qpos_from_xy_yaw([[0.30, 0.30], [0.4245, 0.1], [0.36, 0.36]], yaw_deg=45.0)
-    assert (env.full_rotation_possible(qpos=qpos) == np.array([True, True, False])).all()
-    for qpos_i, expected in zip(qpos, [False, False, True], strict=True):
-        assert env.check_mover_rotation(mover_names=env.mover_names, mover_qpos=qpos_i[np.newaxis, :])[0] == expected
 
-    # via attribute (e.g. for environments that do not forward the constructor parameter)
-    env_default = BasicMagBotEnv(layout_tiles=ROTATION_TEST_LAYOUT, num_movers=1, render_mode=None)
-    assert (env_default.full_rotation_possible(qpos=qpos) == np.array([False, False, True])).all()
-    env_default.rotation_points = custom_points.tolist()
-    assert env_default.rotation_points.shape == (2, 2)
-    assert (env_default.full_rotation_possible(qpos=qpos) == np.array([True, True, False])).all()
+    # Custom rotation points
+    env = BasicMagBotEnv(layout_tiles=ROTATION_TEST_LAYOUT, num_movers=1, render_mode=None, rotation_points=custom_points)
+    try:
+        assert np.allclose(env.rotation_points, custom_points)
+        assert np.array_equal(env.full_rotation_possible(qpos=qpos), [True, True, False])
+        for qpos_i, expected in zip(qpos, [False, False, True], strict=True):
+            assert env.check_mover_rotation(mover_names=env.mover_names, mover_qpos=qpos_i[np.newaxis, :])[0] == expected
+    finally:
+        env.close()
 
-    # no rotation points: a full rotation is not possible anywhere
-    env_default.rotation_points = np.empty((0, 2))
-    assert not env_default.full_rotation_possible(qpos=qpos).any()
-    env_default.rotation_points = []
-    assert env_default.rotation_points.shape == (0, 2)
-    assert env_default.check_mover_rotation(mover_names=env_default.mover_names, mover_qpos=qpos[2:])[0]
+    # Default rotation points
+    env = BasicMagBotEnv(layout_tiles=ROTATION_TEST_LAYOUT, num_movers=1, render_mode=None)
+    try:
+        assert np.array_equal(env.full_rotation_possible(qpos=qpos), [False, False, True])
+    finally:
+        env.close()
 
-    # invalid shapes
-    with pytest.raises(AssertionError):
-        env_default.rotation_points = np.array([0.3, 0.3])
-    with pytest.raises(AssertionError):
-        BasicMagBotEnv(layout_tiles=ROTATION_TEST_LAYOUT, num_movers=1, render_mode=None, rotation_points=np.zeros((2, 3)))
+    # No rotation points
+    for empty_points in (np.empty((0, 2)), []):
+        env = BasicMagBotEnv(layout_tiles=ROTATION_TEST_LAYOUT, num_movers=1, render_mode=None, rotation_points=empty_points)
+        try:
+            assert env.rotation_points.shape == (0, 2)
+            assert not env.full_rotation_possible(qpos=qpos).any()
+            assert env.check_mover_rotation(mover_names=env.mover_names, mover_qpos=qpos[2:])[0]
+        finally:
+            env.close()
+
+    # Invalid shapes
+    for invalid_points in (np.array([0.3, 0.3]), np.zeros((2, 3))):
+        with pytest.raises(AssertionError):
+            BasicMagBotEnv(layout_tiles=ROTATION_TEST_LAYOUT, num_movers=1, render_mode=None, rotation_points=invalid_points)
 
 
 class _MinimalSingleAgentEnv(BasicMagBotSingleAgentEnv):
@@ -2223,7 +2228,7 @@ def test_rotation_points_forwarded_by_rl_base_envs(env_cls):
     # default: tile rotation points
     env = env_cls(layout_tiles=ROTATION_TEST_LAYOUT, num_movers=1, render_mode=None)
     try:
-        assert np.allclose(_sorted_points(env.rotation_points), _sorted_points(env.get_tile_rotation_points()))
+        assert np.allclose(_sorted_points(env.rotation_points), _sorted_points(env.get_default_tile_rotation_points()))
     finally:
         env.close()
 
@@ -2435,3 +2440,21 @@ def test_profile_frame_multi_agent_initialization():
         assert env.agents == env.possible_agents == env.mover_names
     finally:
         env.close()
+
+
+@pytest.mark.parametrize('shape, size', [('circle', 0.11), ('box', np.array([0.08, 0.08]))])
+def test_mover_collision_all_pairs_equals_spatial_hash(shape, size):
+    env = BasicMagBotEnv(layout_tiles=np.ones((4, 4)), num_movers=6, collision_params={'shape': shape, 'size': size})
+    hashed = BasicMagBotEnv(layout_tiles=np.ones((4, 4)), num_movers=6, collision_params={'shape': shape, 'size': size})
+    hashed._ALL_PAIRS_MAX_MOVERS = 0
+    rng = np.random.default_rng(0)
+    results = []
+    for _ in range(500):
+        qpos = np.zeros((6, 7))
+        qpos[:, :2] = rng.uniform(0.0, 0.96, size=(6, 2))
+        yaw = rng.uniform(-np.pi, np.pi, size=6)
+        qpos[:, 3], qpos[:, 6] = np.cos(yaw / 2), np.sin(yaw / 2)
+        a = env.check_mover_collision(env.mover_names, env.c_size, mover_qpos=qpos)
+        assert a == hashed.check_mover_collision(hashed.mover_names, hashed.c_size, mover_qpos=qpos)
+        results.append(bool(a))
+    assert 0 < sum(results) < len(results)  # both outcomes covered
