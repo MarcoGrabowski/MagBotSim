@@ -45,7 +45,7 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
     RAIL_MOUNT_SITE_YAWS = np.array([np.pi, np.pi])
     FLIPPED_ADAPTER_CONNECTIONS = np.array([False, True])
     # yaw offsets (mover yaw - kinematic connection yaw) of movers with the standard adapter (dynamic mode), i.e. a mover attached to
-    # connection 1 (mover a) is rotated by pi
+    # connection 1 (mover a) is rotated by pi; equal to mover_yaw_offsets(), which derives them from the yaw conventions above (see tests)
     MOVER_YAW_OFFSETS = np.array([0.0, np.pi])
     MOVER_WELD_ATTRS = ' solref="0.001 1" solimp="0.9999 0.9999 0.001"'
     MOVER_EXCLUDE_BODIES = ('m_{idx_mover}_rail',)
@@ -67,7 +67,6 @@ class SixDPlatformMagBotsAPM4330(MagBotMoverCoupling):
         assert (indices_mover_a is None) == (indices_mover_b is None), 'specify the movers of both connections or of none (dynamic mode)'
         connection_mover_indices = None if indices_mover_a is None else np.stack([indices_mover_b, indices_mover_a], axis=1)
         self._init_mover_coupling(num_magbots=num_magbots, num_movers=num_movers, connection_mover_indices=connection_mover_indices)
-        assert np.allclose(self.mover_yaw_offsets(), self.MOVER_YAW_OFFSETS)
 
         # minimum and maximum mover distance
         self.min_dist_movers_m = 0.258  # in m

@@ -66,7 +66,7 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
     RAIL_MOUNT_SITE_YAWS = np.array([np.pi, np.pi, 0.0])
     FLIPPED_ADAPTER_CONNECTIONS = np.array([True, False, False])
     # yaw offsets (mover yaw - kinematic connection yaw) of movers with the standard adapter (dynamic mode), i.e. a mover attached to
-    # connection 0 is rotated by pi
+    # connection 0 is rotated by pi; equal to mover_yaw_offsets(), which derives them from the yaw conventions above (see tests)
     MOVER_YAW_OFFSETS = np.array([np.pi, 0.0, 0.0])
     MOVER_EXCLUDE_BODIES = ('mover_{idx_mover}', 'm_{idx_mover}_rail')
     MOVER_ACTUATOR_ATTRS = ' refsite="world_ref"'
@@ -96,7 +96,6 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
         )
         connection_mover_indices = None if indices_mover_c0 is None else np.stack(indices_mover, axis=1)
         self._init_mover_coupling(num_magbots=num_magbots, num_movers=num_movers, connection_mover_indices=connection_mover_indices)
-        assert np.allclose(self.mover_yaw_offsets(), self.MOVER_YAW_OFFSETS)
 
         # gripper qpos
         self.gripper_a_joint_names = [f'gripper_alpha_joint_{idx_magbot}' for idx_magbot in range(0, self.num_magbots)]
