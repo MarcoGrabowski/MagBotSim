@@ -1,4 +1,4 @@
-__version__ = '1.4.0a11'
+__version__ = '1.4.0a12'
 
 from gymnasium.envs.registration import register
 

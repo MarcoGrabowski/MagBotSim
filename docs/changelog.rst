@@ -6,21 +6,7 @@ Unreleased
 
 General
 ^^^^^^^
-1. Flexible coupling between movers and MagBots (``CouplableMagBots``, base class of both MagBot classes):
-    - Both MagBot classes require the number of movers in the environment (``num_movers``, second argument).
-    - Dynamic mode (no mover indices): all movers carry the same mover adapter, and any mover can be attached to and detached from any
-      connection (rail mount) at runtime (``attach_mover()``, ``detach_mover()``). A mover docked at a connection that is entered from
-      the other side is rotated by pi (``MOVER_YAW_OFFSETS``).
-    - Static mode (``indices_mover_c0..c2`` / ``indices_mover_a/b``): the given movers are attached at initialization using the same
-      mechanism; the behavior is unchanged.
-    - ``GripperMagBotsAPM4330.control_gripper()`` and ``SixDPlatformMagBotsAPM4330.control_platform()`` couple only the attached movers
-      (shared implementation in ``CouplableMagBots``). The kinematic yaw of a connection without a mover is held, i.e. a parked
-      MagBot no longer moves when free movers rotate. The mover c-rotation actuators of both MagBots are named
-      ``magbot_mover_actuator_c_{idx_mover}``, and the mover welds ``mover_weld_m{idx_mover}_c{idx_c}_{idx_magbot}``. The integral terms
-      of the mover c-rotation controllers (``integral_term``) are stored per mover.
-    - ``SixDPlatformMagBotsAPM4330.moverSetPose2PlatformSetPose()`` (forward kinematics) uses Euler angles only, like
-      ``platformSetPose2MoverSetPose()``.
-2. ``ReconfigurationEnv`` and its RL variants:
+1. ``ReconfigurationEnv`` and its RL variants:
     - Support more movers than connections (``num_movers``). The movers are assigned to the connections at runtime when they pick up a
       rail mount (``connection_mover_indices``, ``connection_station_indices``). A mover is only attached if its adapter points in the
       direction of the rail mount (mover yaw within +/-90 deg of the docking yaw), since a mover rotated by pi can enter a rail mount
@@ -32,9 +18,7 @@ General
       by values per connection), see ``_get_obs()``.
     - At initialization, the full model XML is saved next to ``reconfiguration_env.py``, e.g. ``reconfiguration_env_gripper.xml`` (see
       ``save_model_xml()``, ``model_xml_path``).
-3. ``MoverImpedanceController.set_joint_mask()`` optionally sets the controls of disabled DoFs to zero (``data``) and no longer validates
-   the joint mask.
-4. New ``ReconfigurationTransportEnv`` (``envs_without_rl_api``), a standalone sibling of ``ReconfigurationEnv``:
+2. New ``ReconfigurationTransportEnv`` (``envs_without_rl_api``), a standalone sibling of ``ReconfigurationEnv``:
     - Same tile layout, profile frame and station as ``ReconfigurationEnv``, two movers and one 6D-Platform MagBot.
     - Infinite transport task: the movers pick up the MagBot from the station, take products from the supply rack of the 6D-Platform
       application example and drop them into its bin by tilting the platform. The supply rack and the bin are located next to each
@@ -44,7 +28,7 @@ General
       (``respawn_product()``). ``step()`` reports both events in the info dict (``product_delivered``, ``product_dropped``).
     - Minimal demo in the script: pickup of the MagBot and transport cycles using the platform set poses of the task (e.g.
       ``SUPPLY_PLATFORM_POSE``, ``BIN_PLATFORM_POSE``).
-5. Rotation limits in ``ReconfigurationEnv``, its RL variants and ``ReconfigurationTransportEnv``:
+3. Rotation limits in ``ReconfigurationEnv``, its RL variants and ``ReconfigurationTransportEnv``:
     - ``check_rotation_violation()`` checks the rotation limits of all movers in every cycle using ``check_mover_rotation()`` with the
       default rotation points of the tiles (``get_default_tile_rotation_points()``). The tolerance and the max. yaw deviation can be configured
       (``rotation_tol``, ``max_yaw_deviation``).
@@ -53,10 +37,10 @@ General
     - The demos rotate the movers only at rotation points (hard-coded start positions of the movers). In
       ``ReconfigurationTransportEnv``, the platform is tilted at the bin with mover a at the rotation point (0.12, 0.12), i.e.
       ``BIN_PLATFORM_POSE`` and ``BIN_POSE`` are shifted by -0.02959 m in x (and the platform by -0.013 m in y).
-6. The demos of ``ReconfigurationEnv`` and ``ReconfigurationTransportEnv`` are reduced to minimal examples (one mover per connection,
+4. The demos of ``ReconfigurationEnv`` and ``ReconfigurationTransportEnv`` are reduced to minimal examples (one mover per connection,
    hard-coded start positions at rotation points).
 
-Pre-Release v1.4.0a11 (2026-12-09)
+Pre-Release v1.4.0a12 (2026-12-10)
 ----------------------------------
 
 General
@@ -98,6 +82,17 @@ General
     - ``SixDPlatformMagBotsAPM4330.moverSetPose2PlatformSetPose()`` calculates the platform pose from the mover poses.
       ``moverDist2PlatformZPos()`` calculates platform heights from mover distances and heights. It clips distances to the allowed
       range and requires both input arrays to have the same shape.
+9. Added flexible mover coupling for Gripper and 6D-Platform MagBots through the shared ``CouplableMagBots`` base class:
+    - Movers can now be attached to or detached from a MagBot's rail mounts during the simulation using ``attach_mover()`` and
+      ``detach_mover()``. Enable this dynamic mode by creating the MagBot without assigning movers. For a fixed assignment (static mode),
+      specify the mover indices when creating the MagBot, as before. Only attached movers control the MagBot's end-effector motion.
+    - Both MagBot constructors now require ``num_movers`` as their second argument.
+    - Mover yaw actuators and welds are now named ``magbot_mover_actuator_c_{idx_mover}`` and
+      ``mover_weld_m{idx_mover}_c{idx_c}_{idx_magbot}``; controller integral terms are stored per mover.
+
+   See :ref:`mover_coupling_api_reference` for coupling modes and yaw conventions.
+10. ``MoverImpedanceController.set_joint_mask()`` optionally sets the controls of disabled DoFs to zero (``data``)
+11. 6D-Platform MagBot: Standardize platform connection order to A=0 and B=1
 
 Bug Fixes
 ^^^^^^^^^
