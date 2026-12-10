@@ -56,8 +56,8 @@ General
 6. The demos of ``ReconfigurationEnv`` and ``ReconfigurationTransportEnv`` are reduced to minimal examples (one mover per connection,
    hard-coded start positions at rotation points).
 
-Pre-Release v1.4.0a8 (2026-12-08)
----------------------------------
+Pre-Release v1.4.0a11 (2026-12-09)
+----------------------------------
 
 General
 ^^^^^^^
@@ -83,6 +83,21 @@ General
     - Optimize mover control, collision checks, rectangle vertex calculations, and dynamics limiting.
     - Prevent unintended changes to MuJoCo body positions.
     - Fix object coverage calculations and reset goal initialization.
+    - Added ``require_mover_clearance`` to pushing environments. By default, sampled object start and goal poses leave conservative room for movers to pass. 
+      Disabling it allows poses closer to outer boundaries and holes while keeping the full object footprint inside the system.
+    - Explicit reset poses supplied through ``options`` override the additional clearance requirement while preserving collision checks, boundary containment, 
+      and the minimum object–goal distance.
+    - Added `mover_boundary_distances`, `object_boundary_distance`, and `object_goal_boundary_distance` to the info dictionary. 
+      Values measure the minimum footprint-to-boundary distance, including holes, and return zero at contact or beyond the boundary.
+    - Add ``precision_ramp_start`` (default: 0.8) and ``max_reset_attempts`` (default: 1000) as constructor arguments across pushing
+      environments and their benchmark variants.
+8. Added forward kinematics (purely geometric, assuming an ideal, rigid mechanism) for the Gripper and 6D-Platform MagBots:
+    - ``GripperMagBotsAPM4330.moverSetPose2GripperSetPose()`` calculates the gripper pose, including finger distance, from mover poses
+      with continuous (unwrapped) mover c-rotations. ``c_turns`` specifies full turns relative to the raw angle from the mover positions.
+      ``finger_angle_to_distance()`` provides an approximate inverse of ``finger_distance_to_angle()`` using the finger calibration.
+    - ``SixDPlatformMagBotsAPM4330.moverSetPose2PlatformSetPose()`` calculates the platform pose from the mover poses.
+      ``moverDist2PlatformZPos()`` calculates platform heights from mover distances and heights. It clips distances to the allowed
+      range and requires both input arrays to have the same shape.
 
 Bug Fixes
 ^^^^^^^^^
