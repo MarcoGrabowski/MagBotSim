@@ -1,22 +1,7 @@
 import numpy as np
 
-from magbotsim.magbots.gripper import GripperMagBotsAPM4330, GripperMagBotsAPM4330Params
+from magbotsim.magbots.gripper import GripperMagBotsAPM4330
 from magbotsim.stations.station import Station
-
-
-def _magbot_m2_offset(m0m1_dist: float, magbot_params: GripperMagBotsAPM4330Params) -> float:
-    """Calculate the distance between the mover attached to connection 2 and the line through the movers attached to connection 0 and 1
-    for a given distance between the movers attached to connection 0 and 1, i.e. the m2 offset that results from the kinematics of the
-    Gripper MagBot (platform height as in ``moverSetPose2GripperSetPose``, mover 2 distance as in ``gripperSetPose2MoverSetPose`` without
-    single-track mode).
-
-    :param m0m1_dist: the distance between the movers attached to connection 0 and 1 [m]
-    :param magbot_params: the parameters of the Gripper MagBot
-    :return: the distance between the mover attached to connection 2 and the line through the movers attached to connection 0 and 1 [m]
-    """
-    p = magbot_params
-    z_p = p.z_b01 + p.z_t01 + np.sqrt(p.k_01**2 - (0.5 * m0m1_dist - p.x_b01 - p.x_t01) ** 2)
-    return float(p.x_t2 + p.x_b2 + np.sqrt(p.k_2**2 - (z_p - p.z_t2 - p.z_b2) ** 2))
 
 
 class GripperStation(Station):
@@ -31,10 +16,10 @@ class GripperStation(Station):
     :param name: the name of the station body in the MuJoCo model, defaults to 'station'
     """
 
-    MAGBOT_M0M1_DIST = 0.48         # [m] distance between mover 0 and mover 1
+    MAGBOT_M0M1_DIST = GripperMagBotsAPM4330.DEFAULT_M0M1_DIST  # [m] distance between mover 0 and mover 1
     # [m] distance between mover 2 and the line through mover 0 and mover 1 (approx. 0.12 m); derived from the kinematics of the default
     # Gripper MagBot, so that the mover poses in the station are exactly reachable (see get_mover_poses)
-    MAGBOT_M2_OFFSET = _magbot_m2_offset(MAGBOT_M0M1_DIST, GripperMagBotsAPM4330Params())
+    MAGBOT_M2_OFFSET = GripperMagBotsAPM4330.DEFAULT_M2_OFFSET
     MOVER_C0C1_REL_X_POS = Station.MOVER_C0C1_REL_X_POS  # [m] x-pos of the movers attached to connection 0 and 1 relative to the m2 mount
 
     # mover positions at which the MagBot is located in the station relative to the m2 mount (station body frame)
@@ -47,7 +32,7 @@ class GripperStation(Station):
     )  # [m]
     # the movers attached to connection 0 enter from -y, the movers attached to connection 1 and 2 from +y
     MOVER_ENTRY_SIGNS = np.array([-1.0, 1.0, 1.0])
-    # the mover docked at connection 0 is rotated by pi (all movers carry the standard mover adapter, see MagBotMoverCoupling)
+    # the mover docked at connection 0 is rotated by pi (all movers carry the standard mover adapter, see CouplableMagBots)
     MOVER_YAW_OFFSETS = GripperMagBotsAPM4330.MOVER_YAW_OFFSETS
     MESH_ASSETS = {
         'station_m0m1_mesh': './misc/reconfiguration_benchmark/station_m0m1.stl',
@@ -60,9 +45,9 @@ class GripperStation(Station):
     # [m] x-distance between the m2 station mesh and the mover c2 at which rail mount 2 is fully seated in the m2 station
     STATION_M2_MOVER_C2_X_DIST = 0.22401599
 
-    STATION_M2_CORRECTION = 0.025               # [m] correction of the m2 station and m2 mount meshes in their y-direction (mesh frame)
+    STATION_M2_CORRECTION = 0.025  # [m] correction of the m2 station and m2 mount meshes in their y-direction (mesh frame)
     # z-pos of the m2 station mesh relative to the m2 mount, such that the station pins are centered in the holes of the rail mounts
-    STATION_M2_Z_POS = 0.00185                  # [m]
+    STATION_M2_Z_POS = 0.00185  # [m]
 
     def _mesh_geoms_xml_str(self) -> list[str]:
         """Generate the XML strings of the (visual-only) m2 mount, m2, m0 and m1 station part geoms.

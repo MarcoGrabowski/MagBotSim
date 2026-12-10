@@ -152,7 +152,8 @@ def proxy_contact_names(env: ReconfigurationEnv) -> list[str]:
 
 def test_no_collision_after_reset(env: ReconfigurationEnv) -> None:
     names = [mujoco.mj_id2name(env.model, mujoco.mjtObj.mjOBJ_GEOM, idx_geom) for idx_geom in env.geom_ids_proxy]
-    assert sum('_rail_rod' in name for name in names) == env.num_movers  # all movers carry a mover adapter
+    assert sum(name.endswith('_rail_rod') for name in names) == env.num_movers  # all movers carry a mover adapter
+    assert sum(name.endswith('_rail_rod_end_cap') for name in names) == env.num_movers
     assert sum('_pins_' in name for name in names) == env.num_connections * 2
     for idx_c in range(env.num_connections):  # each rail mount proxy has jaws (lower layer) and an upper layer
         assert any(f'rail_mount_{idx_c}_0_proxy_lower_' in name for name in names)

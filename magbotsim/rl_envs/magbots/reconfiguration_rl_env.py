@@ -252,7 +252,7 @@ class ReconfigurationRLEnv(ReconfigurationEnv, BasicMagBotSingleAgentEnv):
 
             - the current (x, y) position of the rail mount [m]
             - the docking yaw of the rail mount, i.e. the yaw that a mover must have to pick up the rail mount (see
-              ``MagBotMoverCoupling.get_docking_mover_yaws()``) [rad]
+              ``CouplableMagBots.get_docking_mover_yaws()``) [rad]
             - whether the rail mount is parked in a station (1.0) or carried by a mover (0.0)
         """
         mover_qpos = self.get_mover_qpos(mover_names=self.mover_names, add_noise=True)

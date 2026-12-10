@@ -35,7 +35,7 @@ class PlatformStation(Station):
     )  # [m]
     # the flat sides of both rail mounts point outwards, i.e. the mover attached to connection 0 enters from +y, connection 1 from -y
     MOVER_ENTRY_SIGNS = np.array([1.0, -1.0])
-    # the mover docked at connection 1 (mover a) is rotated by pi (all movers carry the standard mover adapter, see MagBotMoverCoupling)
+    # the mover docked at connection 1 (mover a) is rotated by pi (all movers carry the standard mover adapter, see CouplableMagBots)
     MOVER_YAW_OFFSETS = SixDPlatformMagBotsAPM4330.MOVER_YAW_OFFSETS
     MESH_ASSETS = {'station_m0m1_mesh': './misc/reconfiguration_benchmark/station_m0m1.stl'}
 

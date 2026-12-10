@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from magbotsim import GripperMagBotsAPM4330, GripperMagBotsAPM4330Params, GripperStation
+from magbotsim import GripperMagBotsAPM4330, GripperMagBotsAPM4330Params
 
 # Round-trip tests of the kinematics of the Gripper MagBot: gripperSetPose2MoverSetPose (inverse kinematics) and
 # moverSetPose2GripperSetPose (forward kinematics) must be the exact inverse of each other for reachable poses.
@@ -90,24 +90,3 @@ def test_mover_pose_round_trip(magbots):
     # the finger conversions (angle -> distance -> angle) use two independent splines, i.e. the finger angle is only recovered
     # approximately (~1e-6 rad); this error is amplified by |s_m2| in the c-rotation of the mover attached to connection 2
     assert np.allclose(mover_poses_rt, mover_poses, rtol=0.0, atol=5e-4)
-
-
-@pytest.mark.parametrize('station_yaw', np.deg2rad([-180.0, -135.0, -90.0, 0.0, 45.0, 90.0, 180.0]))
-def test_station_mover_pose_round_trip(magbots, station_yaw):
-    """The gripper pose deduced from the station mover poses must map exactly to the station mover poses, since the rail mounts
-    are only switched between the station and the movers at these positions (see ReconfigurationEnv).
-    """
-    z_m = 0.001
-    station = GripperStation(pos=np.array([0.48, 0.72, 0.01]), yaw=station_yaw)
-    station_mover_poses = station.get_mover_poses(z_m=z_m)[np.newaxis]
-    # the mover docked at connection 0 is rotated by pi (standard mover adapters), the kinematics use the kinematic connection yaws
-    station_mover_poses[:, :, 5] -= GripperStation.MOVER_YAW_OFFSETS
-    assert np.allclose(station_mover_poses[0, :, 5], station_mover_poses[0, 0, 5])
-
-    gripper_pose = magbots.moverSetPose2GripperSetPose(mover_poses=station_mover_poses)
-    mover_poses_rt = magbots.gripperSetPose2MoverSetPose(gripper_pose_d=gripper_pose, z_m=z_m)
-
-    assert np.allclose(mover_poses_rt, station_mover_poses, rtol=0.0, atol=1e-9)
-    # the gripper is closed and horizontal in the station
-    assert np.allclose(gripper_pose[0, 3:5], 0.0, atol=1e-9)
-    assert np.isclose(gripper_pose[0, 6], FINGER_DISTANCE_RANGE[0])

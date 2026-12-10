@@ -135,7 +135,7 @@ class Scene:
             env.data.qvel[env.mover_qvel_qacc_indices[idx_mover]] = 0.0
             self.setposes[idx_mover] = [x, y, env.initial_mover_z_pos, 0.0, 0.0, 0.0]
         mujoco.mj_forward(env.model, env.data)
-        env.last_mover_pos_d = None
+        env.station_handover.reset_handover_detection()
 
     def mover_yaws(self) -> np.ndarray:
         """Return the current (wrapped) yaws of all movers."""
@@ -283,8 +283,7 @@ def test_gripper_rotation_control_switching() -> None:
 @pytest.mark.parametrize('yaw_error_deg', [5.0, -5.0, 180.0])
 def test_wrongly_rotated_movers_collide(magbot_type: str, yaw_error_deg: float) -> None:
     """Movers whose adapters are not aligned with the rail mounts do not pick up the MagBot: a small yaw error causes a collision of the
-    rail rods with the jaws of the rail mounts when entering the station. A mover rotated by pi fits through the jaws, but is not attached
-    (orientation check), i.e. its rail rod hits the jaws when the mover leaves the station along the take-out axis.
+    rail rods with the jaws of the rail mounts when entering the station, and the end cap of a mover rotated by pi hits the jaws.
     """
     scene = Scene(magbot_type=magbot_type, connection_movers=[0, 1] if magbot_type == 'sixD_platform' else [0, 1, 2])
     env = scene.env
@@ -294,16 +293,7 @@ def test_wrongly_rotated_movers_collide(magbot_type: str, yaw_error_deg: float) 
     scene.move(scene.poses['staging'], scene.poses['pre_station'], duration=0.75)
     scene.move(scene.poses['pre_station'], scene.poses['entrance'])
     infos = scene.move(scene.poses['entrance'], scene.poses['station'], check=False)
-    entering_collision = any(info['rail_rod_collision'] for info in infos)
-    assert entering_collision == (abs(yaw_error_deg) < 90.0)
-    if not entering_collision:
-        # take-out along the x-axis of the station (the movers leave the parked rail mounts)
-        taken_out = scene.poses['station'].copy()
-        taken_out[:, :2] += env.stations[0].rotation_matrix_xy() @ np.array([0.05, 0.0])
-        infos = scene.move(scene.poses['station'], taken_out, duration=0.5, check=False)
-        # the first collision is caused by the rail rods (not by rail mounts welded to the movers that hit the station pins)
-        first_collision = next(info for info in infos if info['station_proxy_collision'])
-        assert first_collision['rail_rod_collision'] and not first_collision['station_pin_collision']
+    assert any(info['rail_rod_collision'] for info in infos)
     assert (env.connection_station_indices == 0).all() and (env.connection_mover_indices == -1).all()
     scene.close()
 

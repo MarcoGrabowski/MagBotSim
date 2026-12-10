@@ -30,7 +30,7 @@ class Station:
     MOVER_REL_XY_POS: np.ndarray = np.zeros((0, 2))  # [m]
     MOVER_REL_YAW = np.pi / 2  # [rad]
     # additional yaw of the mover docked at connection idx_c (mover yaw - kinematic connection yaw of the MagBot, 0 or pi), i.e. the mover
-    # of a connection that is entered from the side of the flipped mover adapter is rotated by pi (see MagBotMoverCoupling) (numpy array
+    # of a connection that is entered from the side of the flipped mover adapter is rotated by pi (see CouplableMagBots) (numpy array
     # of shape (num_connections,)). Defaults to zeros.
     MOVER_YAW_OFFSETS: np.ndarray | None = None
     # side along the y-axis of the station body frame from which the mover attached to connection idx_c enters and leaves the station
@@ -72,7 +72,7 @@ class Station:
 
         :param z_m: the mover z-pos (distance between the tile surface and the bottom of a mover) [m]
         :return: the mover poses (numpy array of shape (num_connections, 6) using Euler angles (xyz) in rad). The yaws are the wrapped
-            yaw of the station (incl. ``MOVER_REL_YAW``) plus ``MOVER_YAW_OFFSETS``, i.e. they are not wrapped individually.
+            yaw of the station (including ``MOVER_REL_YAW``) plus ``MOVER_YAW_OFFSETS``, i.e. they are not wrapped individually.
             [idx_c,:]: pose of the mover docked at connection idx_c
         """
         mover_poses = np.zeros((self.num_connections, 6))

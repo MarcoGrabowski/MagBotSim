@@ -13,6 +13,7 @@ from magbotsim import (
     SixDPlatformMagBotsAPM4330,
     Station,
     StationCollisionProxies,
+    StationHandover,
 )
 from magbotsim.magbots.mover_coupling import NO_INDEX
 from magbotsim.utils import geometry_2D_utils, rotations_utils
@@ -29,9 +30,9 @@ class ReconfigurationEnv(BasicMagBotEnv):
 
     The MagBot type is selected at initialization (``magbot_types``). The environment contains at least as many movers as the MagBot has
     connections (rail mounts), see ``num_movers``. All movers carry the same mover adapter, i.e. any mover can pick up any rail mount of
-    the MagBot (see ``MagBotMoverCoupling``). The assignment of the movers to the connections is not fixed, but determined at runtime:
+    the MagBot (see ``CouplableMagBots``). The assignment of the movers to the connections is not fixed, but determined at runtime:
     a mover is attached to a rail mount when it picks up the rail mount from the station and detached when it puts the rail mount back
-    (see ``_update_equality_constraints()``). The current assignment is given by ``connection_mover_indices`` (and
+    (see ``StationHandover.update()``). The current assignment is given by ``connection_mover_indices`` (and
     ``mover_magbot_indices``, ``mover_connection_indices``), the station in which a rail mount is parked by ``connection_station_indices``.
 
     The mover adapter has a direction, i.e. a mover docked at a connection that is entered from the other side is rotated by pi
@@ -126,9 +127,6 @@ class ReconfigurationEnv(BasicMagBotEnv):
         '\t<option timestep="0.001" cone="elliptic" jacobian="dense" gravity="0 0 -9.81" '
         'integrator="implicitfast"><flag diagexact="enable"/></option>'
     )
-    # joint masks of the impedance controllers: all DoFs, or all DoFs except the c-rotation (mover attached to a MagBot)
-    JOINT_MASK_FREE = np.array([1, 1, 1, 1, 1, 1])
-    JOINT_MASK_ATTACHED = np.array([1, 1, 1, 1, 1, 0])
 
     def __init__(
         self,
@@ -182,7 +180,7 @@ class ReconfigurationEnv(BasicMagBotEnv):
         collision_params = {'shape': 'box', 'size': np.array([[0.155 / 2, 0.155 / 2]] * mover_count) + 0.001}
 
         # mover distance m0-m1 of the Gripper MagBot model (configuration in which the MagBot XML is generated)
-        self.initial_m0m1_xy_dist = np.array([0.48, 0.0])  # [m]
+        self.initial_m0m1_xy_dist = np.array([GripperMagBotsAPM4330.DEFAULT_M0M1_DIST, 0.0])  # [m]
         self.initial_mover_z_pos = 0.001
 
         # MagBots (all movers carry a mover adapter, the movers are attached to the connections at runtime)
@@ -242,18 +240,25 @@ class ReconfigurationEnv(BasicMagBotEnv):
         # the rotational damping is computed from the rotational inertia of the movers, which keeps the controller stable regardless of
         # whether a mover carries the MagBot or not, i.e. the same rotational stiffness can be used in both cases. The c-rotations of the
         # movers attached to the MagBot are controlled by the MagBot, i.e. the c-rotation is removed from the joint mask while a mover is
-        # attached (see _set_mover_rotation_control()).
+        # attached (see StationHandover).
         self.impedance_controllers = [
             MoverImpedanceController(
                 model=self.model,
                 mover_joint_name=self.mover_joint_names[mover_idx],
                 mover_half_height=self.mover_size[mover_idx, 2],
-                joint_mask=self.JOINT_MASK_FREE.copy(),
+                joint_mask=StationHandover.JOINT_MASK_FREE.copy(),
                 translational_stiffness=np.array([5000.0, 5000.0, 10.0]),
                 rotational_stiffness=np.array([5.0, 5.0, 5.0]),
             )
             for mover_idx in range(self.num_movers)
         ]
+        # handover of the rail mounts between the stations and the movers (incl. the rotation control of the movers)
+        self.station_handover = StationHandover(
+            stations=self.stations,
+            magbots=self.magbots,
+            switch_tol=self.station_switch_tol,
+            impedance_controllers=self.impedance_controllers,
+        )
 
         # reload model to add MagBots and actuators (includes reset_scene(), i.e. the start positions are sampled if not specified)
         self.reload_model(mover_start_xy_pos=initial_mover_xy_pos)
@@ -331,64 +336,32 @@ class ReconfigurationEnv(BasicMagBotEnv):
         return self.magbots.connection_mover_indices
 
     @property
+    def connection_station_indices(self) -> np.ndarray:
+        """The index of the station in which the rail mount of each connection is parked (numpy array of shape (num_magbots,
+        num_connections), ``NO_INDEX``: rail mount carried by a mover, see ``connections_parked`` and ``StationHandover``).
+        """
+        return self.station_handover.connection_station_indices
+
+    @property
     def connections_parked(self) -> np.ndarray:
         """Whether the rail mount of a connection is parked in a station, i.e. not carried by a mover (numpy array of shape (num_magbots,
         num_connections), bool).
         """
-        return self.connection_station_indices != NO_INDEX
+        return self.station_handover.connections_parked
 
     @property
     def mover_magbot_indices(self) -> np.ndarray:
         """The index of the MagBot to which each mover is attached (numpy array of shape (num_movers,), ``NO_INDEX``: mover not attached,
-        see ``MagBotMoverCoupling.get_mover_attachments()``).
+        see ``CouplableMagBots.get_mover_attachments()``).
         """
         return np.array([NO_INDEX if attachment is None else attachment[0] for attachment in self.magbots.get_mover_attachments()])
 
     @property
     def mover_connection_indices(self) -> np.ndarray:
         """The index of the connection to which each mover is attached (numpy array of shape (num_movers,), ``NO_INDEX``: mover not
-        attached, see ``MagBotMoverCoupling.get_mover_attachments()``).
+        attached, see ``CouplableMagBots.get_mover_attachments()``).
         """
         return np.array([NO_INDEX if attachment is None else attachment[1] for attachment in self.magbots.get_mover_attachments()])
-
-    def _set_mover_rotation_control(self, idx_mover: int, attached: bool) -> None:
-        """Switch the control of the c-rotation of a mover: the c-rotation of a mover attached to the MagBot is controlled by the MagBot,
-        the c-rotations of all other movers by the impedance controllers.
-
-        :param idx_mover: the index of the mover
-        :param attached: whether the mover is attached to a connection
-        """
-        joint_mask = self.JOINT_MASK_ATTACHED if attached else self.JOINT_MASK_FREE
-        self.impedance_controllers[idx_mover].set_joint_mask(joint_mask.copy(), data=self.data)
-
-    def _attach_mover(self, idx_mover: int, idx_magbot: int, idx_c: int) -> None:
-        """Pick up a parked rail mount, i.e. weld the rail mount to the mover instead of the station and switch the rotation control of
-        the mover.
-
-        :param idx_mover: the index of the mover
-        :param idx_magbot: the index of the MagBot
-        :param idx_c: the index of the connection (the rail mount must be parked)
-        """
-        assert self.connections_parked[idx_magbot, idx_c]
-        idx_station = self.connection_station_indices[idx_magbot, idx_c]
-        self.data.eq_active[self.eq_ids_station_weld[idx_magbot, idx_c, idx_station]] = False
-        self.magbots.attach_mover(data=self.data, idx_mover=idx_mover, idx_magbot=idx_magbot, idx_c=idx_c)
-        self.connection_station_indices[idx_magbot, idx_c] = NO_INDEX
-        self._set_mover_rotation_control(idx_mover=idx_mover, attached=True)
-
-    def _detach_mover(self, idx_magbot: int, idx_c: int, idx_station: int) -> None:
-        """Put back a carried rail mount, i.e. weld the rail mount to the station (in its current pose) instead of the mover and switch the
-        rotation control of the mover.
-
-        :param idx_magbot: the index of the MagBot
-        :param idx_c: the index of the connection (the rail mount must be carried by a mover)
-        :param idx_station: the index of the station
-        """
-        self._set_station_weld_relpose(idx_magbot=idx_magbot, idx_c=idx_c, idx_station=idx_station)
-        self.data.eq_active[self.eq_ids_station_weld[idx_magbot, idx_c, idx_station]] = True
-        idx_mover = self.magbots.detach_mover(data=self.data, idx_magbot=idx_magbot, idx_c=idx_c)
-        self.connection_station_indices[idx_magbot, idx_c] = idx_station
-        self._set_mover_rotation_control(idx_mover=idx_mover, attached=False)
 
     ###################################################
     # Model                                           #
@@ -455,12 +428,8 @@ class ReconfigurationEnv(BasicMagBotEnv):
             actuator_lines.append(self.magbots.generate_actuator_xml_strings())
             # join
             actuator_lines.append('\n\t</actuator>')
-            # station welds of the rail mounts (inactive at the beginning, switched by _update_equality_constraints())
-            station_equality_lines = ['\n\t<equality>']
-            for station in self.stations:
-                for idx_magbot in range(0, self.num_magbots):
-                    station_equality_lines.append(station.generate_equality_xml_str(idx_magbot=idx_magbot))
-            station_equality_lines.append('\t</equality>')
+            # station welds of the rail mounts (inactive at the beginning, switched by the station handover)
+            station_equality_lines = ['\n\t<equality>', self.station_handover.generate_equality_xml_str(), '\t</equality>']
             custom_outworldbody_xml_str = custom_model_xml_strings.get('custom_outworldbody_xml_str', None)
             custom_model_xml_strings['custom_outworldbody_xml_str'] = (
                 custom_outworldbody_xml_str + ''.join(actuator_lines) + '\n'.join(station_equality_lines)
@@ -514,7 +483,7 @@ class ReconfigurationEnv(BasicMagBotEnv):
         for idx_mover in range(0, self.num_movers):
             self.impedance_controllers[idx_mover].update_cached_mujoco_data(self.model)
         self.magbots.update_cached_mujoco_data(self.model)
-        self._update_cached_equality_ids()
+        self.station_handover.update_cached_mujoco_data(self.model)
         # IDs of all station collision proxies (rail mount proxies, rail rods and station pins) and of the rail rods and station pins
         proxy_geoms = {
             idx_geom: name
@@ -581,7 +550,6 @@ class ReconfigurationEnv(BasicMagBotEnv):
         mujoco.mj_resetData(self.model, self.data)
         # no mover is attached (resets the MagBot controller states)
         self.magbots.reset_mover_coupling(data=self.data)
-        self.last_mover_pos_d = None
 
         # shift the MagBots in their stations
         if magbot_station_x_offsets is None:
@@ -594,18 +562,13 @@ class ReconfigurationEnv(BasicMagBotEnv):
         self._shift_magbots(x_offsets=self.magbot_station_x_offsets)
         mujoco.mj_forward(self.model, self.data)
 
-        # the MagBots are parked in their stations (MagBot i in station i), i.e. all rail mounts are welded to the stations
-        # [idx_magbot, idx_c]: index of the station to which the rail mount is welded (NO_INDEX: rail mount carried by a mover, see
-        # connections_parked)
-        self.connection_station_indices = np.repeat(np.arange(0, self.num_magbots)[:, np.newaxis], self.num_connections, axis=1)
-        for idx_magbot in range(0, self.num_magbots):
-            for idx_c in range(0, self.num_connections):
-                idx_station = self.connection_station_indices[idx_magbot, idx_c]
-                self._set_station_weld_relpose(idx_magbot=idx_magbot, idx_c=idx_c, idx_station=idx_station)
-                self.data.eq_active[self.eq_ids_station_weld[idx_magbot, idx_c, idx_station]] = True
-        # all movers are free, i.e. their rotations are controlled by the impedance controllers
-        for idx_mover in range(0, self.num_movers):
-            self._set_mover_rotation_control(idx_mover=idx_mover, attached=False)
+        # the MagBots are parked in their stations (MagBot i in station i), i.e. all rail mounts are welded to the stations, and all
+        # movers are free, i.e. their rotations are controlled by the impedance controllers
+        self.station_handover.park_all(
+            model=self.model,
+            data=self.data,
+            connection_station_indices=np.repeat(np.arange(0, self.num_magbots)[:, np.newaxis], self.num_connections, axis=1),
+        )
 
         # mover start positions (movers free on the table)
         if mover_start_xy_pos is None:
@@ -727,7 +690,7 @@ class ReconfigurationEnv(BasicMagBotEnv):
         :return: the positions in connection order (numpy array of shape (num_magbots*num_connections,2)),
             [idx_magbot*num_connections+idx_c,:]: rail mount of connection idx_c of MagBot idx_magbot [m]
         """
-        return self.data.xpos[self.body_ids_rail_mount.flatten(), :2].copy()
+        return self.station_handover.get_rail_mount_xy(self.data).reshape((-1, 2))
 
     ###################################################
     # Collisions and info                             #
@@ -844,118 +807,6 @@ class ReconfigurationEnv(BasicMagBotEnv):
         return info
 
     ###################################################
-    # Welds                                           #
-    ###################################################
-
-    def _update_cached_equality_ids(self) -> None:
-        """Update the cached IDs of the station welds of the rail mounts and of the bodies connected by the station welds (the mover welds
-        are cached by the MagBots).
-        """
-        # [idx_magbot, idx_c]: rail mount of connection idx_c
-        self.body_ids_rail_mount = self.magbots.rail_mount_body_ids.copy()
-        # [idx_magbot, idx_c, idx_station]: weld between the rail mount and the station
-        self.eq_ids_station_weld = np.zeros((self.num_magbots, self.num_connections, self.num_stations), dtype=int)
-        for idx_magbot in range(0, self.num_magbots):
-            for idx_c in range(0, self.num_connections):
-                for idx_station, station in enumerate(self.stations):
-                    self.eq_ids_station_weld[idx_magbot, idx_c, idx_station] = mujoco.mj_name2id(
-                        self.model, mujoco.mjtObj.mjOBJ_EQUALITY, f'{station.name}_weld_c{idx_c}_{idx_magbot}'
-                    )
-        self.body_ids_station = np.array(
-            [mujoco.mj_name2id(self.model, mujoco.mjtObj.mjOBJ_BODY, station.name) for station in self.stations], dtype=int
-        )
-
-    def _set_station_weld_relpose(self, idx_magbot: int, idx_c: int, idx_station: int) -> None:
-        """Set the relative pose of the station weld of a rail mount to the current relative pose between the rail mount and the
-        station, i.e. the rail mount is held in its current pose when the weld is activated.
-
-        :param idx_magbot: the index of the MagBot
-        :param idx_c: the index of the connection whose rail mount is welded to the station
-        :param idx_station: the index of the station to which the rail mount is welded
-        """
-        id_body1 = self.body_ids_rail_mount[idx_magbot, idx_c]
-        id_body2 = self.body_ids_station[idx_station]
-        # weld (anchor = 0): xpos1 + xmat1 @ relpos = xpos2 and xquat1 * relquat = xquat2
-        quat1_inv = np.zeros(4)
-        mujoco.mju_negQuat(quat1_inv, self.data.xquat[id_body1])
-        relpos = np.zeros(3)
-        mujoco.mju_rotVecQuat(relpos, self.data.xpos[id_body2] - self.data.xpos[id_body1], quat1_inv)
-        relquat = np.zeros(4)
-        mujoco.mju_mulQuat(relquat, quat1_inv, self.data.xquat[id_body2])
-
-        eq_id = self.eq_ids_station_weld[idx_magbot, idx_c, idx_station]
-        self.model.eq_data[eq_id, 0:3] = 0.0
-        self.model.eq_data[eq_id, 3:6] = relpos
-        self.model.eq_data[eq_id, 6:10] = relquat
-
-    def _update_equality_constraints(self, mover_pos_d: np.ndarray) -> None:
-        """Switch the welds of the rail mounts between the movers and the stations based on the real rail mount positions. The switch
-        happens on the first step in which a mover leaves (i.e. the distance increases), so that the rail mount does not jump.
-
-        - pick-up: a free mover (not attached to any connection) leaves a parked rail mount, i.e. the last mover set position is within
-          the station switch tolerance of the real position of the nearest parked rail mount and the mover leaves along the take-out axis
-          of the station. Additionally, the adapter of the mover must point in the direction of the rail mount, i.e. the mover yaw must be
-          within +/-90 deg of the docking yaw (see ``MagBotMoverCoupling.get_docking_mover_yaw()``). Then, the rail mount is welded to the
-          mover, i.e. any mover can pick up any rail mount. Smaller yaw errors are not checked, since such a mover collides with the
-          station collision proxies (see ``StationCollisionProxies``) when entering the station. A mover rotated by pi, however, fits
-          through the jaws of the rail mount, i.e. it is not attached and its rail rod hits the jaws when it leaves the station.
-        - put-back: the rail mount carried by a mover is within the station switch tolerance of the nominal station position of its
-          connection and the mover set position moves away from it. If the mover leaves along the entry axis of the station, the rail
-          mount is welded to this station and the mover is free again.
-
-        Entering a station never switches the welds, since the decision only depends on the direction in which the mover leaves.
-
-        :param mover_pos_d: the current mover set positions (numpy array of shape (num_movers, >=2))
-        """
-        if self.last_mover_pos_d is not None:
-            rail_mount_xy = self.get_rail_mount_xy().reshape((self.num_magbots, self.num_connections, 2))
-            mover_attachments = self.magbots.get_mover_attachments()
-            for idx_mover, attachment in enumerate(mover_attachments):
-                last_xy, curr_xy = self.last_mover_pos_d[idx_mover, :2], mover_pos_d[idx_mover, :2]
-                delta = curr_xy - last_xy
-                if np.linalg.norm(delta) < 1e-6:  # ignore deltas close to numerical noise
-                    continue
-
-                if attachment is None:
-                    # pick-up: the free mover leaves the nearest parked rail mount along the take-out axis -> weld to mover
-                    indices_magbot_parked, indices_c_parked = np.nonzero(self.connections_parked)
-                    if len(indices_c_parked) == 0:
-                        continue
-                    last_dists = np.linalg.norm(last_xy - rail_mount_xy[indices_magbot_parked, indices_c_parked], axis=1)
-                    idx_nearest = int(np.argmin(last_dists))
-                    idx_magbot, idx_c = indices_magbot_parked[idx_nearest], indices_c_parked[idx_nearest]
-                    last_dist = last_dists[idx_nearest]
-                    curr_dist = np.linalg.norm(curr_xy - rail_mount_xy[idx_magbot, idx_c])
-                    is_leaving = last_dist < self.station_switch_tol and curr_dist > last_dist
-                    idx_station = self.connection_station_indices[idx_magbot, idx_c]
-                    if not is_leaving or self.stations[idx_station].is_along_entry_axis(delta_xy=delta):
-                        continue
-                    # the mover adapter must point in the direction of the rail mount (a mover rotated by pi fits through the jaws)
-                    mover_quat = self.get_mover_qpos(mover_names=[self.mover_names[idx_mover]], add_noise=False)[0, 3:]
-                    mover_yaw = rotations_utils.vec_quat2euler(mover_quat)[0, 2]
-                    docking_yaw = self.magbots.get_docking_mover_yaw(
-                        data=self.data, idx_mover=idx_mover, idx_magbot=idx_magbot, idx_c=idx_c
-                    )
-                    if abs(np.angle(np.exp(1j * (mover_yaw - docking_yaw)))) >= np.pi / 2:
-                        continue
-                    self._attach_mover(idx_mover=idx_mover, idx_magbot=idx_magbot, idx_c=idx_c)
-                else:
-                    # put-back: the carried rail mount is at the nominal station position of its connection and the mover leaves along
-                    # the entry axis -> weld to station
-                    idx_magbot, idx_c = attachment
-                    station_xy = self.station_mover_poses[:, idx_c, :2]
-                    rail_dists = np.linalg.norm(rail_mount_xy[idx_magbot, idx_c] - station_xy, axis=1)
-                    idx_station = int(np.argmin(rail_dists))
-                    last_dist = np.linalg.norm(last_xy - station_xy[idx_station])
-                    curr_dist = np.linalg.norm(curr_xy - station_xy[idx_station])
-                    is_leaving = rail_dists[idx_station] < self.station_switch_tol and curr_dist > last_dist
-                    if not is_leaving or not self.stations[idx_station].is_along_entry_axis(delta_xy=delta):
-                        continue
-                    self._detach_mover(idx_magbot=idx_magbot, idx_c=idx_c, idx_station=idx_station)
-
-        self.last_mover_pos_d = mover_pos_d.copy()
-
-    ###################################################
     # Kinematics and control                          #
     ###################################################
 
@@ -1020,7 +871,7 @@ class ReconfigurationEnv(BasicMagBotEnv):
     def _get_mover_quats_d(self, mover_setposes: np.ndarray) -> np.ndarray:
         """Return the desired mover rotations for the impedance controllers. The c-rotations of the movers attached to the MagBot are
         controlled by the MagBot, i.e. the impedance controllers ignore the c-rotation of these movers (see
-        ``_set_mover_rotation_control()``).
+        ``StationHandover``).
 
         :param mover_setposes: the desired mover poses (numpy array of shape (num_movers, 6) using Euler angles (xyz) in rad)
         :return: the desired mover rotations as quaternions (numpy array of shape (num_movers, 4))
@@ -1038,7 +889,7 @@ class ReconfigurationEnv(BasicMagBotEnv):
         """
         quats_d = self._get_mover_quats_d(mover_setposes=mover_setposes) if mover_quats_d is None else mover_quats_d
         # weld the rail mounts to the movers or the station
-        self._update_equality_constraints(mover_pos_d=mover_setposes)
+        self.station_handover.update(model=self.model, data=self.data, mover_pos_d=mover_setposes)
         # update controls for mover impedance controllers
         mover_attachments = self.magbots.get_mover_attachments()
         for idx_mover, attachment in enumerate(mover_attachments):

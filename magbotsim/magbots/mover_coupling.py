@@ -4,8 +4,8 @@ from mujoco import MjData, MjModel
 from magbotsim.utils.rotations_utils import ContinuousYawExtractor
 
 # entry of an index array that does not refer to any object, e.g. a connection without a mover in ``connection_mover_indices`` or a
-# rail mount carried by a mover in ``ReconfigurationEnv.connection_station_indices``. Use the boolean masks (``connections_carried``,
-# ``ReconfigurationEnv.connections_parked``) or ``get_mover_attachments()`` instead of comparing with this value.
+# rail mount not parked in any station in ``StationHandover.connection_station_indices``. Use the boolean masks (``connections_carried``,
+# ``StationHandover.connections_parked``) or ``get_mover_attachments()`` instead of comparing with this value.
 NO_INDEX = -1
 
 
@@ -18,7 +18,7 @@ def wrap_angle(angle: np.ndarray | float) -> np.ndarray:
     return np.angle(np.exp(1j * np.asarray(angle, dtype=np.float64)))
 
 
-class MagBotMoverCoupling:
+class CouplableMagBots:
     """Mixin for MagBot classes that implements the coupling between the movers and the connections (rail mounts) of the MagBots.
 
     Each mover that can carry a rail mount has a mover adapter (body ``m_{idx_mover}_rail``), whose rail site

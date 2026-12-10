@@ -6,7 +6,7 @@ from scipy.interpolate import CubicSpline
 from magbotsim.utils import rotations_utils, mujoco_utils
 from magbotsim.utils.rotations_utils import ContinuousYawExtractor
 from magbotsim.stations.station_collision_proxies import StationCollisionProxies
-from magbotsim.magbots.mover_coupling import MagBotMoverCoupling
+from magbotsim.magbots.mover_coupling import CouplableMagBots
 
 
 @dataclass(frozen=True)
@@ -35,10 +35,25 @@ class GripperMagBotsAPM4330Params:
     f_d_max: float = 0.017
 
 
-class GripperMagBotsAPM4330(MagBotMoverCoupling):
+def _m2_offset_from_m0m1_dist(m0m1_dist: float, magbot_params: GripperMagBotsAPM4330Params) -> float:
+    """Calculate the distance between the mover attached to connection 2 and the line through the movers attached to connection 0 and 1
+    for a given distance between the movers attached to connection 0 and 1, i.e. the m2 offset that results from the kinematics of the
+    Gripper MagBot (platform height as in ``moverSetPose2GripperSetPose()``, mover 2 distance as in ``gripperSetPose2MoverSetPose()``
+    without single-track mode).
+
+    :param m0m1_dist: the distance between the movers attached to connection 0 and 1 [m]
+    :param magbot_params: the parameters of the Gripper MagBot
+    :return: the distance between the mover attached to connection 2 and the line through the movers attached to connection 0 and 1 [m]
+    """
+    p = magbot_params
+    z_p = p.z_b01 + p.z_t01 + np.sqrt(p.k_01**2 - (0.5 * m0m1_dist - p.x_b01 - p.x_t01) ** 2)
+    return float(p.x_t2 + p.x_b2 + np.sqrt(p.k_2**2 - (z_p - p.z_t2 - p.z_b2) ** 2))
+
+
+class GripperMagBotsAPM4330(CouplableMagBots):
     """Base class for Gripper MagBots. This class can handle multiple Gripper MagBots, allowing calculations to be vectorized.
 
-    The movers are coupled with the connections (rail mounts) of the MagBots as described in ``MagBotMoverCoupling``. Either the movers
+    The movers are coupled with the connections (rail mounts) of the MagBots as described in ``CouplableMagBots``. Either the movers
     attached to the connections are specified (static mode: ``indices_mover_c0``, ``indices_mover_c1`` and ``indices_mover_c2``) or not
     (dynamic mode), in which case the movers are attached to and detached from the connections at runtime (``attach_mover()``,
     ``detach_mover()``). The c-rotations of the attached movers are coupled with the gripper rotations and the finger
@@ -59,8 +74,13 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
         MagBot in stations. If None, the rail mount meshes collide as usual.
     """
 
+    # default configuration in which the MagBot XML is generated: distance between the rail mounts of connection 0 and 1 (= mover
+    # distance), and distance between the rail mount of connection 2 and the line through the rail mounts of connection 0 and 1 (approx.
+    # 0.12 m), derived from the kinematics with the default parameters, so that the default configuration is exactly reachable
+    DEFAULT_M0M1_DIST = 0.48  # [m]
+    DEFAULT_M2_OFFSET = _m2_offset_from_m0m1_dist(DEFAULT_M0M1_DIST, GripperMagBotsAPM4330Params())  # [m]
     NUM_CONNECTIONS = 3
-    # yaw conventions in connection order (see MagBotMoverCoupling): kinematic connection yaw - rail mount yaw (rail_mount_1 is rotated
+    # yaw conventions in connection order (see CouplableMagBots): kinematic connection yaw - rail mount yaw (rail_mount_1 is rotated
     # by pi), the yaws of the rail mount sites, and the connections that are entered from the side of the flipped adapter (connection 0)
     RAIL_MOUNT_YAW_OFFSETS = np.array([0.0, np.pi, 0.0])
     RAIL_MOUNT_SITE_YAWS = np.array([np.pi, np.pi, 0.0])
@@ -356,7 +376,7 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
         fingers. This method is vectorized and can therefore couple the rotations for multiple MagBots.
 
         The gripper rotations and the finger angle are derived from the kinematic connection yaws, i.e. the continuous yaws of the attached
-        movers (minus the yaw offset of the mover, see ``MagBotMoverCoupling``). The kinematic yaw of a connection without a mover (e.g.
+        movers (minus the yaw offset of the mover, see ``CouplableMagBots``). The kinematic yaw of a connection without a mover (e.g.
         a rail mount parked in a station) is held, i.e. a parked gripper does not move. The c-rotations of the attached movers are
         controlled by a PID controller, whereas the c-rotation actuators of all other movers are set to zero.
 
@@ -862,7 +882,7 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
                 '\t\t\t\t</body>',
                 '\t\t\t</body>',
                 '\t\t\t<!-- connection 1 -->',
-                f'\t\t\t<body name="rail_mount_1_{idx_magbot}" pos="0.48 0 0" euler="0 0 3.14159" gravcomp="1">',
+                f'\t\t\t<body name="rail_mount_1_{idx_magbot}" pos="{self.DEFAULT_M0M1_DIST} 0 0" euler="0 0 3.14159" gravcomp="1">',
                 f'\t\t\t\t<joint name="rail_mount_1_joint_{idx_magbot}" type="slide" axis="1 0 0" damping="0.1"/>',
                 f'\t\t\t\t<joint name="rail_mount_1_joint_yaw_{idx_magbot}" type="hinge" axis="0 0 1"/>',
                 f'\t\t\t\t<geom name="rail_mount_geom_1_{idx_magbot}" type="mesh" euler="0 0 -1.5707963" mesh="rail_mount_m1m2_mesh" '
@@ -908,7 +928,8 @@ class GripperMagBotsAPM4330(MagBotMoverCoupling):
                 '\t\t\t\t</body>',
                 '\t\t\t</body>',
                 '\t\t\t<!-- connection 2 -->',
-                f'\t\t\t<body name="rail_mount_2_{idx_magbot}" pos="0.24 -0.12 0" gravcomp="1">',
+                f'\t\t\t<body name="rail_mount_2_{idx_magbot}" pos="{0.5 * self.DEFAULT_M0M1_DIST} {-self.DEFAULT_M2_OFFSET} 0" '
+                'gravcomp="1">',
                 f'\t\t\t\t<joint name="rail_mount_2_joint_{idx_magbot}" type="slide" axis="0 1 0" damping="0.1"/>',
                 f'\t\t\t\t<joint name="rail_mount_2_joint_yaw_{idx_magbot}" type="hinge" axis="0 0 1"/>',
                 f'\t\t\t\t<geom name="rail_mount_geom_2_{idx_magbot}" type="mesh" mesh="rail_mount_m1m2_mesh" euler="0 0 1.5707963" '

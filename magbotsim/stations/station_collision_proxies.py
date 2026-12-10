@@ -8,7 +8,9 @@ class StationCollisionProxies:
     The rail mount, mover adapter and station meshes are visual-only, since MuJoCo collides meshes by their convex hulls, which would
     overlap the docked MagBot and the movers. Instead, the following proxies (boxes) collide with everything:
 
-    - rail rod (one per mover): the dovetail of the mover adapter (``m_i_rail``) that slides between the jaws of a rail mount.
+    - rail rod (one per mover): the dovetail of the mover adapter (``m_i_rail``) that slides between the jaws of a rail mount, with
+      an end cap, which stops at the flat side of the rail mount when the mover is docked. A mover rotated by pi, which enters a rail
+      mount from the flat side, hits the jaws with its end cap. From the round side, however, it fits through the jaws.
     - rail mount proxy (one per rail mount): a disk-shaped body with the footprint of the real rail mount (a disk, which is cut flat
       on one side and has two shoulders there). Its lower layer consists of the two jaws, which form a channel along the x-axis of
       the rail mount (= x-axis of the mover), through which the rail rod slides when an empty mover enters or leaves a station. Its
@@ -25,10 +27,12 @@ class StationCollisionProxies:
     i.e. the sideways clearance is exactly ``tol``.
 
     :param tol: the sideways misalignment [m] with which a mover (or a MagBot carried by movers) can enter a station without
-        colliding. With ``tol=0``, the proxies match the real geometries exactly, i.e. in practice they always collide.
-        Defaults to 0.002
+        colliding. It is also the clearance between the end cap and the flat side of a rail mount when the mover is docked, i.e. the
+        overshoot along the entry axis with which a mover can dock without colliding. With ``tol=0``, the proxies match the real
+        geometries exactly, i.e. in practice they always collide. Defaults to 0.002
     """
 
+    # fmt: off
     PROXY_NAME_PREFIX = 'proxy_'        # prefix of all proxy geom names
     GEOM_GROUP = 3                      # hidden by default in the MuJoCo viewer
 
@@ -47,6 +51,9 @@ class StationCollisionProxies:
     RAIL_ROD_Y_RANGE = (-0.07, 0.05)    # [m]
     RAIL_ROD_HALF_W = 0.025             # [m] half width
     RAIL_ROD_Z_RANGE = (0.0005, 0.02)   # [m] (the bottom is slightly above the top of the mover, which is at z=0.0001)
+    # end cap: end flange of the mover adapter (same z-range as the rail rod); the proxy ends tol before the flat side of the rail mount
+    END_CAP_Y_RANGE = (-0.07, -0.065)   # [m] y-range of the real end flange in the mover adapter body frame
+    END_CAP_HALF_W = 0.05               # [m] half width (= JAW_OUTER_Y)
     # station pins (station_m0m1.stl / station_m2.stl), centered in the holes of the rail mount (rail_mount_m0.stl /
     # rail_mount_m1m2.stl: 12.55 x 4.35 mm, i.e. the real pins have a clearance of about 0.3 mm sideways and 0.2 mm vertically)
     HOLE_X = 0.0325                     # [m] x-pos of the hole centers (+/-)
@@ -59,11 +66,22 @@ class StationCollisionProxies:
     VERTICAL_CLEARANCE = 0.0005         # [m] between the top of the rail rod and the upper layer of the rail mount proxy
     # all proxies are inflated by this amount to avoid z-fighting with the visual meshes (the slots are widened accordingly)
     INFLATION = 0.0001                  # [m]
+    # fmt: on
 
     def __init__(self, tol: float = 0.002) -> None:
         assert 0.0 <= tol < self.JAW_OUTER_Y - self.RAIL_ROD_HALF_W, 'tol is too large, the jaws would vanish'
         assert self.HOLE_X - 0.5 * self.PIN_W - tol > 0.0, 'tol is too large, the holes would overlap'
+        assert self._end_cap_y_max(tol) > self.END_CAP_Y_RANGE[0], 'tol is too large, the end cap would vanish'
         self.tol = tol
+
+    def _end_cap_y_max(self, tol: float) -> float:
+        """Return the y-pos of the front face of the end cap in the mover adapter body frame (before the inflation), such that the
+        clearance to the flat side of the (inflated) rail mount proxy is exactly ``tol`` when the mover is docked.
+
+        :param tol: the clearance [m]
+        :return: the y-pos of the front face of the end cap [m]
+        """
+        return self.RAIL_MOUNT_X_MIN - tol - 2 * self.INFLATION
 
     def _box_xml_str(self, name: str, lo: np.ndarray, hi: np.ndarray, rgba: str, indent: str) -> str:
         """Generate the XML string of an axis-aligned box proxy geom. The box is inflated by ``INFLATION`` on all sides.
@@ -190,10 +208,10 @@ class StationCollisionProxies:
         return '\n'.join(lines)
 
     def rail_rod_xml_str(self, body_name: str, indent: str = '\t\t\t\t') -> str:
-        """Generate the XML string of the rail rod, which has to be added as a child body of the mover adapter body (``m_i_rail``).
-        The origin of the mover adapter body coincides with the rail mount origin if the rail mount is welded to the mover, and the
-        y-axis of the mover adapter body is aligned with the x-axis of the rail mount (the mover adapter body is rotated by +/-90 deg
-        relative to the mover).
+        """Generate the XML string of the rail rod including its end cap, which has to be added as a child body of the mover adapter
+        body (``m_i_rail``). The origin of the mover adapter body coincides with the rail mount origin if the rail mount is welded to
+        the mover, and the y-axis of the mover adapter body is aligned with the x-axis of the rail mount (the mover adapter body is
+        rotated by +/-90 deg relative to the mover). The end cap is located at the negative y-end of the rail rod.
 
         :param body_name: the name of the rail rod body (also used as part of the geom name)
         :param indent: the indentation of the body XML line, defaults to 4 tabs
@@ -201,9 +219,12 @@ class StationCollisionProxies:
         """
         lo = np.array([-self.RAIL_ROD_HALF_W, self.RAIL_ROD_Y_RANGE[0], self.RAIL_ROD_Z_RANGE[0]])
         hi = np.array([self.RAIL_ROD_HALF_W, self.RAIL_ROD_Y_RANGE[1], self.RAIL_ROD_Z_RANGE[1]])
+        cap_lo = np.array([-self.END_CAP_HALF_W, self.END_CAP_Y_RANGE[0], self.RAIL_ROD_Z_RANGE[0]])
+        cap_hi = np.array([self.END_CAP_HALF_W, self._end_cap_y_max(self.tol), self.RAIL_ROD_Z_RANGE[1]])
         lines = [
             f'{indent}<body name="{body_name}" pos="0 0 0">',
             self._box_xml_str(body_name, lo, hi, '0 0.6 1 0.8', indent + '\t'),
+            self._box_xml_str(f'{body_name}_end_cap', cap_lo, cap_hi, '0 0.6 1 0.8', indent + '\t'),
             f'{indent}</body>',
         ]
         return '\n'.join(lines)

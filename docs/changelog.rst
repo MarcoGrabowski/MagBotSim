@@ -6,8 +6,7 @@ Unreleased
 
 General
 ^^^^^^^
-1. Flexible coupling between movers and MagBots (``MagBotMoverCoupling``, used by ``GripperMagBotsAPM4330`` and
-   ``SixDPlatformMagBotsAPM4330``):
+1. Flexible coupling between movers and MagBots (``CouplableMagBots``, base class of both MagBot classes):
     - Both MagBot classes require the number of movers in the environment (``num_movers``, second argument).
     - Dynamic mode (no mover indices): all movers carry the same mover adapter, and any mover can be attached to and detached from any
       connection (rail mount) at runtime (``attach_mover()``, ``detach_mover()``). A mover docked at a connection that is entered from
@@ -15,7 +14,7 @@ General
     - Static mode (``indices_mover_c0..c2`` / ``indices_mover_a/b``): the given movers are attached at initialization using the same
       mechanism; the behavior is unchanged.
     - ``GripperMagBotsAPM4330.control_gripper()`` and ``SixDPlatformMagBotsAPM4330.control_platform()`` couple only the attached movers
-      (shared implementation in ``MagBotMoverCoupling``). The kinematic yaw of a connection without a mover is held, i.e. a parked
+      (shared implementation in ``CouplableMagBots``). The kinematic yaw of a connection without a mover is held, i.e. a parked
       MagBot no longer moves when free movers rotate. The mover c-rotation actuators of both MagBots are named
       ``magbot_mover_actuator_c_{idx_mover}``, and the mover welds ``mover_weld_m{idx_mover}_c{idx_c}_{idx_magbot}``. The integral terms
       of the mover c-rotation controllers (``integral_term``) are stored per mover.
@@ -24,7 +23,8 @@ General
 2. ``ReconfigurationEnv`` and its RL variants:
     - Support more movers than connections (``num_movers``). The movers are assigned to the connections at runtime when they pick up a
       rail mount (``connection_mover_indices``, ``connection_station_indices``). A mover is only attached if its adapter points in the
-      direction of the rail mount (mover yaw within +/-90 deg of the docking yaw), since a mover rotated by pi fits through the jaws.
+      direction of the rail mount (mover yaw within +/-90 deg of the docking yaw), since a mover rotated by pi can enter a rail mount
+      from its round side.
     - The c-rotation of a mover attached to the MagBot (Gripper or 6D-Platform) is controlled by the MagBot, the c-rotations of all other
       movers by the impedance controllers. The control is switched when a mover is attached or detached (also in
       ``ReconfigurationTransportEnv``).
@@ -34,8 +34,8 @@ General
       ``save_model_xml()``, ``model_xml_path``).
 3. ``MoverImpedanceController.set_joint_mask()`` optionally sets the controls of disabled DoFs to zero (``data``) and no longer validates
    the joint mask.
-4. New ``ReconfigurationTransportEnv`` (``envs_without_rl_api``), a standalone sibling of ``ReconfigurationEnv`` with the same tile
-   layout, profile frame and station, two movers and one 6D-Platform MagBot:
+4. New ``ReconfigurationTransportEnv`` (``envs_without_rl_api``), a standalone sibling of ``ReconfigurationEnv``:
+    - Same tile layout, profile frame and station as ``ReconfigurationEnv``, two movers and one 6D-Platform MagBot.
     - Infinite transport task: the movers pick up the MagBot from the station, take products from the supply rack of the 6D-Platform
       application example and drop them into its bin by tilting the platform. The supply rack and the bin are located next to each
       other at the bottom long side, i.e. the MagBot does not have to turn.
