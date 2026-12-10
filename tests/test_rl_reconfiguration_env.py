@@ -14,10 +14,10 @@ COLLISION_KEYS = {
     'station_pin_collision',
     'rotation_violation',
 }
-# initial mover positions in connection order (6D-Platform MagBot: connection 0 (mover b) is parked at the +x side of the station)
+# initial mover positions in connection order (6D-Platform MagBot: connection 1 (mover b) is parked at the +x side of the station)
 INITIAL_MOVER_XY_POS = {
     'gripper': np.array([[0.250, 0.150], [0.710, 0.150], [0.480, 0.150]]),  # [m]
-    'sixD_platform': np.array([[0.710, 0.150], [0.250, 0.150]]),  # [m]
+    'sixD_platform': np.array([[0.250, 0.150], [0.710, 0.150]]),  # [m]
 }
 STATION_POSES = np.array([[0.480, 0.720, 0.01, np.deg2rad(-90)]])  # (x, y, z, yaw) of the station anchor
 

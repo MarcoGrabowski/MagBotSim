@@ -111,8 +111,7 @@ def test_platform_station_mover_pose_round_trip(yaw: float) -> None:
     station = PlatformStation(pos=STATION_POS, yaw=yaw)
     station_mover_poses = station.get_mover_poses(z_m=MOVER_Z)
     station_mover_poses[:, 5] -= PlatformStation.MOVER_YAW_OFFSETS
-    # connection order [b, a] -> kinematics order [a, b]
-    mover_poses = station_mover_poses[np.newaxis, ::-1]
+    mover_poses = station_mover_poses[np.newaxis]
 
     platform_pose = magbots.moverSetPose2PlatformSetPose(mover_poses=mover_poses)
     mover_poses_rt = magbots.platformSetPose2MoverSetPose(platform_pose_d=platform_pose, mover_z_d=MOVER_Z)
@@ -128,18 +127,18 @@ def test_platform_station_mover_pose_round_trip(yaw: float) -> None:
 
 
 def _magbot_xml_strings(magbots, station, parts: dict) -> dict:
-    """Generate the MagBot in the station: the MagBot base is located at the mover docked at connection 0. The yaw of the Gripper MagBot
-    is given by the direction from connection 0 to connection 1, the c-rotation of the 6D-Platform by the direction from connection 1
-    (mover a) to connection 0 (mover b).
+    """Generate the MagBot in the station. Gripper MagBot: the MagBot base is located at the mover docked at connection 0, and its yaw
+    is given by the direction from connection 0 to connection 1. 6D-Platform MagBot: the MagBot base is located at the mover docked at
+    connection 1 (mover b), and the platform c-rotation is given by the direction from connection 0 (mover a) to connection 1 (mover b).
     """
     xy = station.get_mover_poses(z_m=MOVER_Z)[:, :2]
-    pos = np.array([[xy[0, 0], xy[0, 1], MOVER_Z]])
+    yaw = np.arctan2(*(xy[1] - xy[0])[::-1])
     if isinstance(magbots, GripperMagBotsAPM4330):
-        yaw = np.arctan2(*(xy[1] - xy[0])[::-1])
+        pos = np.array([[xy[0, 0], xy[0, 1], MOVER_Z]])
         return magbots.generate_magbot_xml_strings(
             initial_pos_xyz_mover_c0=pos, custom_model_xml_strings=parts, initial_yaw=np.array([yaw])
         )
-    yaw = np.arctan2(*(xy[0] - xy[1])[::-1])
+    pos = np.array([[xy[1, 0], xy[1, 1], MOVER_Z]])
     return magbots.generate_magbot_xml_strings(initial_pos_xyz_mover_b=pos, custom_model_xml_strings=parts, initial_yaw=np.array([yaw]))
 
 

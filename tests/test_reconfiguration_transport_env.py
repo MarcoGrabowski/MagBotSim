@@ -115,19 +115,19 @@ def test_product_dropped_and_respawned(env: ReconfigurationTransportEnv) -> None
 
 
 def assert_bin_platform_pose_at_rotation_point(env: ReconfigurationTransportEnv) -> None:
-    """Assert that mover a (connection 1) is at a rotation point if the platform is tilted at the bin."""
+    """Assert that mover a (connection 0) is at a rotation point if the platform is tilted at the bin."""
     dump = env.bin_platform_pose.copy()
     dump[3] = env.DUMP_PLATFORM_A_ROT
     mover_poses = env.get_mover_poses_from_magbot_setpose(magbot_setposes=dump.reshape((1, 6)))
-    yaw_change = np.angle(np.exp(1j * (mover_poses[1, 5] - env.station_mover_poses[0, 1, 5])))
+    yaw_change = np.angle(np.exp(1j * (mover_poses[0, 5] - env.station_mover_poses[0, 0, 5])))
     assert abs(yaw_change) > np.deg2rad(10.0)
     qpos = np.zeros((1, 7))
-    qpos[0, :2] = mover_poses[1, :2]
+    qpos[0, :2] = mover_poses[0, :2]
     assert env.full_rotation_possible(qpos=qpos)[0]
 
 
 def test_bin_platform_pose_at_rotation_point(env: ReconfigurationTransportEnv) -> None:
-    # tilting the platform rotates mover a (connection 1) by more than the max. yaw deviation, i.e. mover a must be at a rotation point
+    # tilting the platform rotates mover a (connection 0) by more than the max. yaw deviation, i.e. mover a must be at a rotation point
     assert_bin_platform_pose_at_rotation_point(env)
 
 

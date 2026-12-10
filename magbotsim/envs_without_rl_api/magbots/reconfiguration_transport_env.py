@@ -39,9 +39,9 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
     runtime: a mover is attached to a rail mount when it picks up the rail mount from the station and detached when it puts the rail
     mount back (see ``StationHandover.update()``). The current assignment is given by ``connection_mover_indices`` (and
     ``mover_magbot_indices``, ``mover_connection_indices``), the station in which a rail mount is parked by
-    ``connection_station_indices``. Connection 0 (rail mount 0) is attached to the mover that controls the platform's beta-rotation
-    (mover b) and connection 1 (rail mount 1) to the mover that controls the alpha-rotation (mover a), see
-    ``SixDPlatformMagBotsAPM4330``. The mover docked at connection 1 is rotated by pi (see ``MOVER_YAW_OFFSETS``).
+    ``connection_station_indices``. Connection 0 (rail mount 0) is attached to the mover that controls the platform's alpha-rotation
+    (mover a) and connection 1 (rail mount 1) to the mover that controls the beta-rotation (mover b), see
+    ``SixDPlatformMagBotsAPM4330``. The mover docked at connection 0 is rotated by pi (see ``MOVER_YAW_OFFSETS``).
 
     The movers are controlled by impedance controllers. The c-rotation of a mover attached to a connection of the MagBot is controlled by
     the MagBot (coupling of the mover rotations with the platform rotations, see ``SixDPlatformMagBotsAPM4330.control_platform()``), the
@@ -389,10 +389,10 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         # (x, y, z) of the MagBot bases; the z-pos is the z-pos of the movers, the (x, y) positions are deduced from the stations
         station_pos_xyz = np.tile(mover_qpos[0, :3], (self.num_magbots, 1))
         station_mover_xy_pos = self.station_mover_poses[: self.num_magbots, :, :2]  # (num_magbots, num_connections, 2)
-        # the MagBot base is located at rail mount 0 (connection 0, mover b) and the platform c-rotation is given by the direction from
-        # mover a (connection 1) to mover b (connection 0)
-        station_pos_xyz[:, :2] = station_mover_xy_pos[:, 0]
-        station_ab_xy_dirs = station_mover_xy_pos[:, 0] - station_mover_xy_pos[:, 1]
+        # the MagBot base is located at rail mount 1 (connection 1, mover b) and the platform c-rotation is given by the direction from
+        # mover a (connection 0) to mover b (connection 1)
+        station_pos_xyz[:, :2] = station_mover_xy_pos[:, 1]
+        station_ab_xy_dirs = station_mover_xy_pos[:, 1] - station_mover_xy_pos[:, 0]
         station_platform_yaws = np.arctan2(station_ab_xy_dirs[:, 1], station_ab_xy_dirs[:, 0])
         custom_model_xml_strings = self.magbots.generate_magbot_xml_strings(
             initial_pos_xyz_mover_b=station_pos_xyz,
@@ -967,10 +967,10 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         :return: the mover set poses in connection order (numpy array of shape (num_magbots*num_connections, 6) using Euler angles (xyz)
             in rad)
         """
-        # [a, b] -> connection order [b, a] (the platform set poses are copied, since they are clipped in-place)
+        # the platform set poses are copied, since they are clipped in-place
         mover_poses = self.magbots.platformSetPose2MoverSetPose(
             platform_pose_d=magbot_setposes.copy(), mover_z_d=float(self.initial_mover_zpos)
-        )[:, ::-1].copy()
+        )
         mover_poses[:, :, 5] += self.magbots.MOVER_YAW_OFFSETS[np.newaxis, :]
         return mover_poses.reshape((-1, 6))
 
@@ -984,8 +984,7 @@ class ReconfigurationTransportEnv(BasicMagBotEnv):
         """
         mover_poses = mover_poses.reshape((self.num_magbots, self.num_connections, 6)).copy()
         mover_poses[:, :, 5] -= self.magbots.MOVER_YAW_OFFSETS[np.newaxis, :]
-        # connection order [b, a] -> [a, b]
-        return self.magbots.moverSetPose2PlatformSetPose(mover_poses=mover_poses[:, ::-1])
+        return self.magbots.moverSetPose2PlatformSetPose(mover_poses=mover_poses)
 
     def _control_magbot(self, mover_setposes: np.ndarray) -> None:
         """Couple the MagBot mechanics with the attached movers (platform a,b-rotations).

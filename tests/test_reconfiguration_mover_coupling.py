@@ -2,14 +2,14 @@ import mujoco
 import numpy as np
 import pytest
 
-from magbotsim import GripperMagBotsAPM4330, SixDPlatformMagBotsAPM4330
+from magbotsim import GripperMagBotsAPM4330
 from magbotsim.envs_without_rl_api.magbots.reconfiguration_env import ReconfigurationEnv
 from magbotsim.magbots.mover_coupling import wrap_angle
 from magbotsim.utils.rotations_utils import vec_quat2euler
 
-# Tests of the coupling between the movers and the connections (rail mounts) of the MagBots: any mover can pick up any rail mount of a
-# MagBot in the reconfiguration env (more movers than connections), the rotation control of the movers is switched when a mover is
-# attached or detached, and the static mode (movers specified at initialization) of the MagBot classes.
+# Tests of the coupling between the movers and the connections (rail mounts) of the MagBots in the reconfiguration env: any mover can pick
+# up any rail mount of a MagBot (more movers than connections), and the rotation control of the movers is switched when a mover is
+# attached or detached. The static and dynamic mode of the MagBot classes are tested in test_mover_coupling.py.
 
 NUM_CYCLES = 20
 STATION_POSES = np.array([[0.480, 0.720, 0.01, np.deg2rad(-90)]])  # (x, y, z, yaw) of the station anchor
@@ -190,7 +190,7 @@ def test_any_mover_carries_any_connection(magbot_type: str, connection_movers: l
 
     scene.pick_up()
     assert_carried(scene)
-    # the docked movers have the docking yaws (Gripper: connection 0 is rotated by pi, 6D-Platform: connection 1 is rotated by pi)
+    # the docked movers have the docking yaws (Gripper: connection 0 is rotated by pi, 6D-Platform: connection 0 is rotated by pi)
     yaw_errors = wrap_angle(scene.mover_yaws()[scene.connection_movers] - env.station_mover_poses[0, :, 5])
     assert np.abs(yaw_errors).max() < np.deg2rad(1.0)
 
@@ -339,81 +339,8 @@ def test_gripper_yaw_branches() -> None:
 
 
 ###################################################
-# Static and dynamic mode (MagBot classes)        #
+# Number of movers (reconfiguration env)          #
 ###################################################
-
-
-def test_static_mode_gripper() -> None:
-    magbots = GripperMagBotsAPM4330(
-        num_magbots=2,
-        num_movers=6,
-        indices_mover_c0=np.array([0, 3]),
-        indices_mover_c1=np.array([1, 4]),
-        indices_mover_c2=np.array([2, 5]),
-    )
-    assert not magbots.dynamic_mover_coupling
-    assert magbots.num_movers == 6
-    assert np.array_equal(magbots.connection_mover_indices, [[0, 1, 2], [3, 4, 5]])
-    # the movers have the adapter orientation of their connection, i.e. no yaw offsets (same kinematics as the MagBot)
-    assert np.allclose(magbots.mover_adapter_yaws, [-np.pi / 2, np.pi / 2, np.pi / 2] * 2)
-    for idx_mover in range(6):
-        assert magbots.get_mover_yaw_offset(idx_mover=idx_mover, idx_c=idx_mover % 3) == pytest.approx(0.0)
-    # welds between all movers and rail mounts, only the welds of the specified movers are active
-    xml_strings = magbots.generate_magbot_xml_strings(
-        initial_pos_xyz_mover_c0=np.zeros((2, 3)), custom_model_xml_strings={'custom_mover_body_xml_str_list': [None] * 6}
-    )
-    equality_xml = xml_strings['custom_outworldbody_xml_str']
-    assert equality_xml.count('<weld name="mover_weld_') == 6 * 6
-    for idx_mover in range(6):
-        weld = f'<weld name="{magbots.mover_weld_name(idx_mover=idx_mover, idx_c=idx_mover % 3, idx_magbot=idx_mover // 3)}"'
-        assert 'active="true"' in equality_xml.split(weld)[1].split('/>')[0]
-    assert equality_xml.count('active="true"') == 6
-
-
-def test_static_mode_unused_movers() -> None:
-    """In static mode, only the specified movers get an adapter; the other movers of the environment are not attached."""
-    magbots = GripperMagBotsAPM4330(
-        num_magbots=1, num_movers=7, indices_mover_c0=np.array([2]), indices_mover_c1=np.array([3]), indices_mover_c2=np.array([4])
-    )
-    assert not magbots.dynamic_mover_coupling
-    assert magbots.num_movers == 7
-    assert np.array_equal(magbots.adapter_mover_indices, [2, 3, 4])
-    assert magbots.get_mover_attachments() == [None, None, (0, 0), (0, 1), (0, 2), None, None]
-
-
-def test_static_mode_platform() -> None:
-    magbots = SixDPlatformMagBotsAPM4330(num_magbots=2, num_movers=4, indices_mover_a=np.array([0, 2]), indices_mover_b=np.array([1, 3]))
-    assert not magbots.dynamic_mover_coupling
-    # connection order [b, a]
-    assert np.array_equal(magbots.connection_mover_indices, [[1, 0], [3, 2]])
-    assert np.allclose(magbots.mover_adapter_yaws, [-np.pi / 2, np.pi / 2] * 2)
-    for idx_magbot in range(2):
-        for idx_c in range(2):
-            idx_mover = magbots.connection_mover_indices[idx_magbot, idx_c]
-            assert magbots.get_mover_yaw_offset(idx_mover=idx_mover, idx_c=idx_c) == pytest.approx(0.0)
-
-
-@pytest.mark.parametrize('magbot_class', [GripperMagBotsAPM4330, SixDPlatformMagBotsAPM4330])
-def test_dynamic_mode(magbot_class: type) -> None:
-    magbots = magbot_class(num_magbots=1, num_movers=5)
-    assert magbots.dynamic_mover_coupling
-    assert (magbots.connection_mover_indices == -1).all()
-    assert np.allclose(magbots.mover_adapter_yaws, np.pi / 2)
-    # all movers carry the standard adapter, i.e. the yaw offsets only depend on the connection
-    assert np.allclose(np.abs(magbots.pair_yaw_offsets), magbot_class.MOVER_YAW_OFFSETS[np.newaxis, :])
-    assert np.allclose(magbot_class.mover_yaw_offsets(), magbot_class.MOVER_YAW_OFFSETS)
-    assert magbots.get_mover_attachments() == [None] * 5
-    assert not magbots.connections_carried.any()
-
-
-def test_invalid_mode_arguments() -> None:
-    indices = np.array([0])
-    with pytest.raises(AssertionError):
-        GripperMagBotsAPM4330(num_magbots=1, num_movers=3, indices_mover_c0=indices, indices_mover_c1=indices + 1)
-    with pytest.raises(AssertionError):
-        SixDPlatformMagBotsAPM4330(num_magbots=1, num_movers=2, indices_mover_a=indices)
-    with pytest.raises(AssertionError):  # one mover for two connections
-        SixDPlatformMagBotsAPM4330(num_magbots=1, num_movers=2, indices_mover_a=indices, indices_mover_b=indices)
 
 
 def test_reconfiguration_env_num_movers() -> None:
@@ -423,56 +350,4 @@ def test_reconfiguration_env_num_movers() -> None:
     assert env.num_movers == 6 and env.num_connections == 2
     assert env.mover_start_xy_pos.shape == (6, 2)
     assert not env.check_mover_collision(mover_names=env.mover_names, c_size=env.c_size)
-    env.close()
-
-
-@pytest.fixture
-def headless_example_envs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The example envs of the static mode do not expose the render mode, i.e. rendering is disabled for all BasicMagBotEnvs."""
-    from magbotsim import BasicMagBotEnv
-
-    init = BasicMagBotEnv.__init__
-
-    def headless_init(self, *args, **kwargs) -> None:
-        kwargs['render_mode'] = None
-        init(self, *args, **kwargs)
-
-    monkeypatch.setattr(BasicMagBotEnv, '__init__', headless_init)
-
-
-@pytest.mark.usefixtures('headless_example_envs')
-def test_static_mode_gripper_example_env_follows_setpose() -> None:
-    from magbotsim.envs_without_rl_api.magbots.gripper_example_env import GripperMagBotExampleEnv
-
-    env = GripperMagBotExampleEnv()
-    p = env.magbot_params
-    gripper_setposes = np.array(
-        [
-            [0.48, 0.36, p.z_p_min + p.n + 0.03, np.deg2rad(-10.0), np.deg2rad(15.0), np.deg2rad(5.0), 0.01],
-            [1.44, 0.36, p.z_p_min + p.n + 0.03, np.deg2rad(-5.0), np.deg2rad(-10.0), np.deg2rad(-5.0), 0.005],
-        ]
-    )
-    for _ in range(0, 100):
-        env.step(gripper_setposes=gripper_setposes, single_track=np.array([False, True]), num_cycles=NUM_CYCLES)
-    # the gripper rotations and finger angles (derived from the mover rotations) reach the set pose
-    abf_d = np.stack([gripper_setposes[:, 3], gripper_setposes[:, 4], env.magbots.finger_distance_to_angle(gripper_setposes[:, 6])], axis=1)
-    assert np.allclose(env.data.ctrl[env.magbots.gripper_abf_actuator_ids], abf_d, atol=np.deg2rad(1.0))
-    gripper_pose = env.magbots.get_gripper_pose(env.model, env.data, indices_magbots=np.arange(2))
-    assert np.linalg.norm(gripper_pose[:, :2] - gripper_setposes[:, :2], axis=1).max() < 0.01
-    env.close()
-
-
-@pytest.mark.usefixtures('headless_example_envs')
-def test_static_mode_platform_example_env_follows_setpose() -> None:
-    from magbotsim.envs_without_rl_api.magbots.sixD_platform_example_env import SixDPlatformMagBotExampleEnv
-
-    env = SixDPlatformMagBotExampleEnv()
-    platform_setposes = np.array(
-        [[0.56, 0.40, 0.24, np.deg2rad(5.0), np.deg2rad(-4.0), np.deg2rad(10.0)], [1.30, 0.38, 0.24, np.deg2rad(-3.0), 0.0, 0.0]]
-    )
-    for _ in range(0, 100):
-        env.step(platform_setposes=platform_setposes.copy(), num_cycles=NUM_CYCLES)
-    platform_pose = env.magbots.get_platform_pose(env.model, env.data, indices_magbots=np.arange(2))
-    assert np.linalg.norm(platform_pose[:, :3] - platform_setposes[:, :3], axis=1).max() < 0.01
-    assert np.abs(wrap_angle(vec_quat2euler(platform_pose[:, 3:]) - platform_setposes[:, 3:])).max() < np.deg2rad(1.0)
     env.close()

@@ -18,11 +18,11 @@ from magbotsim.utils.rotations_utils import vec_quat2euler
 # initial positions before they drive to the station.
 
 NUM_CYCLES = 20
-# initial mover positions in connection order (6D-Platform MagBot: connection 0 (mover b) is parked at the +x side of the station). All
+# initial mover positions in connection order (6D-Platform MagBot: connection 1 (mover b) is parked at the +x side of the station). All
 # positions are rotation points (tile centers).
 INITIAL_MOVER_XY_POS = {
     'gripper': np.array([[0.240, 0.120], [0.720, 0.120], [0.480, 0.120]]),  # [m]
-    'sixD_platform': np.array([[0.720, 0.120], [0.240, 0.120]]),  # [m]
+    'sixD_platform': np.array([[0.240, 0.120], [0.720, 0.120]]),  # [m]
 }
 STATION_POSES = np.array([[0.480, 0.720, 0.01, np.deg2rad(-90)]])  # (x, y, z, yaw) of the station anchor
 
@@ -432,11 +432,12 @@ def test_magbot_parked_in_station(env: ReconfigurationEnv) -> None:
     assert not move(env, initial_poses(env), initial_poses(env), duration=0.0, hold=1.0)
     assert np.abs(env.get_rail_mount_xy() - env.station_mover_poses[0, :, :2]).max() < 0.0002
     if env.magbot_type == 'sixD_platform':
-        # the platform of the parked MagBot is level and its c-rotation equals the mover rotation in the station
+        # the platform of the parked MagBot is level and its c-rotation equals the rotation of mover b (connection 1, no yaw offset) in
+        # the station
         platform_pose = env.magbots.get_platform_pose(env.model, env.data, indices_magbots=np.array([0]))[0]
         a, b, c = vec_quat2euler(platform_pose[np.newaxis, 3:])[0]
         assert abs(a) < np.deg2rad(0.5) and abs(b) < np.deg2rad(0.5)
-        assert abs(np.angle(np.exp(1j * (c - env.station_mover_poses[0, 0, 5])))) < np.deg2rad(0.5)
+        assert abs(np.angle(np.exp(1j * (c - env.station_mover_poses[0, 1, 5])))) < np.deg2rad(0.5)
 
 
 def test_magbot_kinematics_round_trip(env: ReconfigurationEnv, poses: dict[str, np.ndarray]) -> None:

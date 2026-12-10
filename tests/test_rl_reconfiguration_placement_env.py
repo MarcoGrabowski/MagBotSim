@@ -15,11 +15,11 @@ COLLISION_KEYS = {
     'station_pin_collision',
     'rotation_violation',
 }
-# initial mover positions in connection order (6D-Platform MagBot: connection 0 (mover b) is parked at the +x side of the station). All
+# initial mover positions in connection order (6D-Platform MagBot: connection 1 (mover b) is parked at the +x side of the station). All
 # positions are rotation points (tile centers), i.e. the movers can rotate to the docking yaws there.
 INITIAL_MOVER_XY_POS = {
     'gripper': np.array([[0.240, 0.120], [0.720, 0.120], [0.480, 0.120]]),  # [m]
-    'sixD_platform': np.array([[0.720, 0.120], [0.240, 0.120]]),  # [m]
+    'sixD_platform': np.array([[0.240, 0.120], [0.720, 0.120]]),  # [m]
 }
 
 

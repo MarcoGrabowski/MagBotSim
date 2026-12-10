@@ -36,11 +36,10 @@ class ReconfigurationEnv(BasicMagBotEnv):
     ``mover_magbot_indices``, ``mover_connection_indices``), the station in which a rail mount is parked by ``connection_station_indices``.
 
     The mover adapter has a direction, i.e. a mover docked at a connection that is entered from the other side is rotated by pi
-    (Gripper MagBot: connection 0, 6D-Platform MagBot: connection 1, see ``MOVER_YAW_OFFSETS`` of the MagBots). The station mover poses
-    (``station_mover_poses``) and the mover set poses computed from MagBot set poses (``get_mover_poses_from_magbot_setpose()``) contain
-    these rotations. For the 6D-Platform MagBot, connection 0 (rail mount 0) is attached to the mover that controls the platform's
-    beta-rotation (mover b) and connection 1 (rail mount 1) to the mover that controls the alpha-rotation (mover a), see
-    ``SixDPlatformMagBotsAPM4330``.
+    (connection 0 of both MagBots, see ``MOVER_YAW_OFFSETS`` of the MagBots). The station mover poses (``station_mover_poses``) and the
+    mover set poses computed from MagBot set poses (``get_mover_poses_from_magbot_setpose()``) contain these rotations. For the
+    6D-Platform MagBot, connection 0 (rail mount 0) is attached to the mover that controls the platform's alpha-rotation (mover a) and
+    connection 1 (rail mount 1) to the mover that controls the beta-rotation (mover b), see ``SixDPlatformMagBotsAPM4330``.
 
     The movers are controlled by impedance controllers. The c-rotation of a mover attached to a connection of the MagBot is controlled by
     the MagBot (coupling of the mover rotations with the gripper rotations and the finger, see ``GripperMagBotsAPM4330.control_gripper()``,
@@ -393,10 +392,10 @@ class ReconfigurationEnv(BasicMagBotEnv):
                 custom_model_xml_strings=custom_model_xml_strings,
                 initial_yaw=station_magbot_yaws,
             )
-        # 6D-Platform MagBot: the MagBot base is located at rail mount 0 (connection 0, mover b) and the platform c-rotation is given by
-        # the direction from mover a (connection 1) to mover b (connection 0)
-        station_pos_xyz[:, :2] = station_mover_xy_pos[:, 0]
-        station_ab_xy_dirs = station_mover_xy_pos[:, 0] - station_mover_xy_pos[:, 1]
+        # 6D-Platform MagBot: the MagBot base is located at rail mount 1 (connection 1, mover b) and the platform c-rotation is given by
+        # the direction from mover a (connection 0) to mover b (connection 1)
+        station_pos_xyz[:, :2] = station_mover_xy_pos[:, 1]
+        station_ab_xy_dirs = station_mover_xy_pos[:, 1] - station_mover_xy_pos[:, 0]
         station_platform_yaws = np.arctan2(station_ab_xy_dirs[:, 1], station_ab_xy_dirs[:, 0])
         custom_model_xml_strings = self.magbots.generate_magbot_xml_strings(
             initial_pos_xyz_mover_b=station_pos_xyz,
@@ -829,10 +828,10 @@ class ReconfigurationEnv(BasicMagBotEnv):
                 gripper_pose_d=magbot_setposes, z_m=self.initial_mover_zpos, single_track=single_track
             )
         else:
-            # [a, b] -> connection order [b, a] (the platform set poses are copied, since they are clipped in-place)
+            # the platform set poses are copied, since they are clipped in-place
             mover_poses = self.magbots.platformSetPose2MoverSetPose(
                 platform_pose_d=magbot_setposes.copy(), mover_z_d=float(self.initial_mover_zpos)
-            )[:, ::-1].copy()
+            )
         mover_poses[:, :, 5] += self.magbots.MOVER_YAW_OFFSETS[np.newaxis, :]
         return mover_poses.reshape((-1, 6))
 
@@ -849,8 +848,7 @@ class ReconfigurationEnv(BasicMagBotEnv):
         mover_poses[:, :, 5] -= self.magbots.MOVER_YAW_OFFSETS[np.newaxis, :]
         if isinstance(self.magbots, GripperMagBotsAPM4330):
             return self.magbots.moverSetPose2GripperSetPose(mover_poses=mover_poses)
-        # connection order [b, a] -> [a, b]
-        return self.magbots.moverSetPose2PlatformSetPose(mover_poses=mover_poses[:, ::-1])
+        return self.magbots.moverSetPose2PlatformSetPose(mover_poses=mover_poses)
 
     def _control_magbot(self, mover_setposes: np.ndarray) -> None:
         """Couple the MagBot mechanics with the attached movers (gripper rotations and fingers, or platform a,b-rotations).
@@ -965,7 +963,7 @@ if __name__ == '__main__':
 
     # start positions of the movers in connection order, derived from the tile layout: the rotation points nearest to the docked mover
     # positions shifted to the center of the table (y), connection 2 of the Gripper MagBot one tile half-size lower. With the default
-    # layout: gripper [[0.24, 0.36], [0.72, 0.36], [0.48, 0.24]], sixD_platform [[0.72, 0.36], [0.24, 0.36]] [m]
+    # layout: gripper [[0.24, 0.36], [0.72, 0.36], [0.48, 0.24]], sixD_platform [[0.24, 0.36], [0.72, 0.36]] [m]
     station = env.stations[0]
     p_station = env.station_mover_poses[0]
     table_xy_min, table_xy_max = env.table_xy_limits
